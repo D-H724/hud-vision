@@ -1,0 +1,7 @@
+ultralytics>=8.4      # YOLO26 detection, tracking, pose
+opencv-python
+lap                   # tracker assignment (ByteTrack)
+numpy
+# for --depth (Depth Anything V2 metric):
+torch
+transformers
