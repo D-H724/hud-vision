@@ -1,0 +1,16 @@
+# BoT-SORT tuned for the HUD: stricter about starting tracks (fewer phantom objects),
+# more forgiving about keeping them (fewer ID switches / flicker when briefly occluded).
+# The detector runs with conf=0.15 so weak detections can still extend existing tracks
+# (second-stage matching), but only confident detections (>= 0.50) can create new ones.
+tracker_type: botsort
+track_high_thresh: 0.40   # first-stage match threshold
+track_low_thresh: 0.15    # second-stage (recovery) threshold
+new_track_thresh: 0.50    # minimum confidence to start a new track
+track_buffer: 45          # frames a lost track is kept for re-identification (~1.5 s at 30 FPS)
+match_thresh: 0.80
+fuse_score: True
+gmc_method: sparseOptFlow # compensates head/camera motion
+proximity_thresh: 0.5
+appearance_thresh: 0.8
+with_reid: False
+model: auto

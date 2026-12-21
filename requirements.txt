@@ -1,7 +1,9 @@
-ultralytics>=8.4      # YOLO26 detection, tracking, pose
+ultralytics>=8.4      # YOLO26 detection + tracking
 opencv-python
-lap                   # tracker assignment (ByteTrack)
+lap                   # tracker assignment
 numpy
+pillow                # TrueType text rendering for the HUD
+torch                 # for an NVIDIA GPU install the CUDA build: see README
+torchvision
 # for --depth (Depth Anything V2 metric):
-torch
 transformers
