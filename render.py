@@ -766,3 +766,100 @@ class HUDRenderer:
             self.panel(out, hud, x1, y1, x1 + w, y1 + h, fade=a)
             self.text.add(self.W // 2, y1 + h // 2, self.toast_text, 17, ICE, "SemiBold", "mm", track=3,
                           alpha=a)
+
+
+# ------------------------------------------------------------------ phone pairing screen
+class PairingScreen:
+    """
+    Shown in the HUD window while it waits for the phone: QR code, link, steps and live status,
+    in the HUD's own style. The static part is drawn once; frame() only adds the status rows.
+    """
+
+    STEPS = (
+        "Put the phone and this laptop on the same Wi-Fi, or the laptop on the phone's hotspot",
+        "Scan the code with the phone camera, or type the link below into Chrome",
+        "On the security warning tap  Advanced  then  Proceed  (it is this laptop's own key)",
+        "Tap  Allow  for the camera, then hold the phone sideways",
+    )
+
+    def __init__(self, W, H, url):
+        self.W, self.H, self.url = W, H, url
+        self.u = u = H / 1080.0
+        self.fonts = Fonts(u)
+        self.text = TextLayer(self.fonts, u)
+        S = self.S
+        img = np.zeros((H, W, 3), np.uint8)
+        img[:] = (14, 8, 3)
+        # soft centre glow, so the screen reads as lit glass, not a flat fill
+        y, x = np.mgrid[0:H, 0:W].astype(np.float32)
+        r = np.sqrt(((x - W / 2) / (W / 2)) ** 2 + ((y - H / 2) / (H / 2)) ** 2)
+        glow = np.clip(1.0 - r / 1.2, 0, 1)[..., None] ** 2 * np.array((52, 30, 8), np.float32)
+        img = cv2.add(img, glow.astype(np.uint8))
+
+        bw = 1420                                          # composition width on the 1080p grid
+        self.x0 = x0 = (W - S(bw)) // 2
+        self.y0 = y0 = H // 2 - S(250)
+        tile = 500
+        # QR on a white tile (dark modules on light: what phone scanners expect)
+        qr = cv2.QRCodeEncoder.create().encode(url)
+        scale = max(1, S(tile - 40) // qr.shape[0])
+        qr = cv2.resize(qr, (qr.shape[1] * scale, qr.shape[0] * scale), interpolation=cv2.INTER_NEAREST)
+        side = S(tile)
+        tx, ty = x0, y0
+        img[ty:ty + side, tx:tx + side] = 255
+        ox, oy = tx + (side - qr.shape[1]) // 2, ty + (side - qr.shape[0]) // 2
+        img[oy:oy + qr.shape[0], ox:ox + qr.shape[1]] = qr[..., None]
+        self._brackets(img, tx - S(16), ty - S(16), tx + side + S(16), ty + side + S(16), S(34))
+
+        cx = self.cx = x0 + S(tile + 90)                   # text column
+        t = self.text
+        t.add(cx, y0 + S(6), "PHONE CAMERA LINK", 50, ICE, "Bold Condensed", "lt", track=5)
+        t.add(cx, y0 + S(74), "Uses the phone's own camera and browser  ·  nothing to install",
+              23, MUTED, "Regular", "lt", track=1)
+        cv2.line(img, (cx, y0 + S(116)), (cx + S(830), y0 + S(116)), sc(CYAN, 0.55), max(1, S(1.5)),
+                 cv2.LINE_AA)
+        size = 23                                         # one size for all steps: the longest fits
+        while size > 16 and max(t.width(st, size, "Regular") for st in self.STEPS) > S(800):
+            size -= 1
+        for i, step in enumerate(self.STEPS):
+            yy = y0 + S(150 + i * 54)
+            cv2.rectangle(img, (cx, yy - S(2)), (cx + S(30), yy + S(28)), sc(CYAN, 0.8), max(1, S(1.5)),
+                          cv2.LINE_AA)
+            t.add(cx + S(15), yy + S(13), str(i + 1), 19, CYAN, "Bold", "mm")
+            t.add(cx + S(50), yy + S(13), step, size, ICE, "Regular", "lm")
+        t.add(cx, y0 + S(386), "LINK", 17, MUTED, "SemiBold Condensed", "lt", track=4)
+        size = 27
+        while size > 16 and t.width(url, size, "SemiBold Condensed") > S(830):
+            size -= 1
+        t.add(cx, y0 + S(412), url, size, CYAN, "SemiBold Condensed", "lt", track=1)
+
+        t.add(W // 2, H - S(52), "Q  QUIT        F  FULLSCREEN", 16, DIM_TXT, "SemiBold Condensed", "mm",
+              track=4)
+        self._brackets(img, S(36), S(36), W - S(36), H - S(36), S(60), alpha=0.5)
+        t.add(S(70), S(66), "HUD VISION", 20, CYAN, "Bold Condensed", "lt", track=6)
+        self.static = t.flush(img)
+
+    def S(self, v):
+        return int(round(v * self.u))
+
+    def _brackets(self, img, x1, y1, x2, y2, L, alpha=0.85):
+        c, w = sc(CYAN, alpha), max(1, self.S(2))
+        for (x, y, dx, dy) in ((x1, y1, 1, 1), (x2, y1, -1, 1), (x1, y2, 1, -1), (x2, y2, -1, -1)):
+            cv2.line(img, (x, y), (x + dx * L, y), c, w, cv2.LINE_AA)
+            cv2.line(img, (x, y), (x, y + dy * L), c, w, cv2.LINE_AA)
+
+    def frame(self, phone_ok, ai_ok, now):
+        img = self.static.copy()
+        S, t = self.S, self.text
+        pulse = 0.55 + 0.45 * math.sin(now * 2 * math.pi * 1.2)
+        rows = (("PHONE", "CONNECTED" if phone_ok else "WAITING FOR THE PHONE", phone_ok),
+                ("AI CORE", "READY" if ai_ok else "LOADING MODEL", ai_ok))
+        for i, (label, state, ok) in enumerate(rows):
+            x = self.cx + S(i * 400)
+            y = self.y0 + S(486)
+            col = GREEN if ok else AMBER
+            cv2.circle(img, (x + S(7), y), S(7), sc(col, 1.0 if ok else pulse), -1, cv2.LINE_AA)
+            t.add(x + S(26), y, label, 17, MUTED, "SemiBold Condensed", "lm", track=4)
+            t.add(x + S(26) + t.width(label, 17, "SemiBold Condensed", 4) + S(14), y, state, 19,
+                  col, "SemiBold Condensed", "lm", track=2, alpha=1.0 if ok else 0.6 + 0.4 * pulse)
+        return t.flush(img)

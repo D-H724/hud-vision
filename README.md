@@ -27,6 +27,7 @@ frame rate can drop by half or more.
 python hud.py                      # webcam, fullscreen, best model for your hardware
 python hud.py --windowed           # in a window
 python hud.py --depth              # add Depth Anything V2 metric depth (better ranging, slower)
+python hud.py --source phone       # the phone's own camera, through its browser (see below)
 python hud.py --source clip.mp4    # a video file (or an image) instead of the webcam
 python hud.py --save demo.mp4      # record the HUD (real-time speed, encoded in the background)
 python hud.py --display 1920x1080  # force a render resolution (default: native screen resolution)
@@ -46,17 +47,45 @@ Useful options: `--conf 0.45` (confidence a track needs before it is shown), `--
 (proximity-warning distance in metres), `--hfov 70` (camera field of view, used for ranging),
 `--model yolo26x.pt` (largest model: most accurate, slowest).
 
-## Using a phone as the camera
-The laptop GPU does the detection (large, accurate model); the phone only supplies the video.
-1. Connect the phone as a webcam: a USB webcam app such as DroidCam (lowest latency), or Windows 11
-   Phone Link → *Use as a connected camera* (wireless, Android 10+).
-2. Find its camera number: `python hud.py --list-cameras`
-3. Run with it: `python hud.py --source 1` (use the number from step 2)
-4. Calibrate ranging for the phone lens once: `python hud.py --source 1 --calibrate`, stand 2 m away,
-   then always pass the printed value: `--focal <number>`.
+## Using a phone as the camera (nothing to install on the phone)
+The phone's own camera streams to the laptop through the phone's normal browser (Chrome or Samsung
+Internet). The laptop GPU runs the large, accurate model; the phone only supplies the video and, if
+you want, shows the finished HUD full-screen.
 
-Wi-Fi IP-camera apps also work with their stream URL: `python hud.py --source http://<phone-ip>:<port>/video`
-(the HUD always takes the newest frame, so delay never builds up).
+1. Put the phone and the laptop on the **same Wi-Fi**, or connect the laptop to the **phone's hotspot**.
+2. Run `python hud.py --source phone`. The HUD window shows a QR code and a link.
+3. Scan the QR code with the phone camera (or type the link into Chrome).
+4. The browser warns that the connection is not private, because the laptop uses its own self-signed
+   certificate. Tap **Advanced → Proceed**. You only need to do this again after clearing browser data.
+5. Tap **Allow** for the camera and hold the phone sideways. The HUD starts on its own.
+6. Optional: tap **HUD view** on the phone to see the HUD full-screen there (for a phone-in-helmet
+   setup); swipe back to leave it.
+
+Keep the page open and the screen on (the page keeps it awake). If the link drops, the HUD shows
+`PHONE LINK LOST` and carries on as soon as frames arrive again.
+
+Options: `--phone-res 1280x720` (frame size the phone sends: 1280x720 is smooth on normal Wi-Fi,
+1920x1080 needs strong Wi-Fi), `--phone-view-width 1280` (sharpness of the HUD sent back in HUD view),
+`--phone-port 8443`.
+
+Calibrate ranging for the phone lens once: `python hud.py --source phone --calibrate`, stand exactly
+2 m away, then always pass the printed number as `--focal <number>` (with the same `--phone-res`).
+
+**Troubleshooting**
+- *Page does not open:* check both devices are on the same network. Some public or campus Wi-Fi blocks
+  devices from reaching each other: use the phone's hotspot instead. The first time, Windows may ask
+  whether Python can accept connections; allow it.
+- *"Camera blocked":* tap the icon left of the address → Permissions → Camera → Allow, then *Try again*.
+- *Laptop not reachable* on the phone: the HUD is not running, or it was restarted. Each run uses a new
+  link, so scan the new QR code.
+
+The link has a random key, so other devices on the network cannot send frames or watch the HUD.
+
+**Other ways:** a webcam app such as DroidCam, or Windows 11 Phone Link → *Use as a connected camera*.
+Find the camera number with `python hud.py --list-cameras` (use the one marked `LIVE`) and run
+`python hud.py --source <number>`. If it shows `NO PICTURE` (black, or a crossed-out phone icon), the
+app's PC client is not connected to the phone. IP-camera apps work with their URL:
+`python hud.py --source http://<phone-ip>:<port>/video`.
 
 ## What the HUD shows
 - **Targets**: people, vehicles and animals get corner brackets and a card (name, range, confidence,
@@ -101,5 +130,6 @@ not shown or shown as the closest class it resembles.
 - `hud.py`: entry point: camera capture, detection worker thread, main loop, controls, recording
 - `vision.py`: perception: track confirmation, label voting, de-duplication, ranging, threat, alerts
 - `render.py`: the Full-HD HUD renderer
+- `phonecam.py` + `phone.html`: phone camera link (HTTPS server on the laptop + the page the phone opens)
 - `hud_tracker.yaml`: tracker settings
 - `tests/test_vision.py`: behaviour tests (`python -m pytest tests` or `python tests/test_vision.py`)

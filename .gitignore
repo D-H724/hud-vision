@@ -6,3 +6,5 @@ __pycache__/
 *.onnx
 *.mp4
 hud_*.png
+# phone link: self-signed HTTPS certificate and private key (made on first use)
+.phonecam/

@@ -11,6 +11,7 @@ Run:
     python hud.py --windowed           # in a window instead of fullscreen
     python hud.py --depth              # add Depth Anything V2 metric depth
     python hud.py --source clip.mp4    # video file (or an image) instead of the webcam
+    python hud.py --source phone       # the phone's own camera via its browser (no app), over Wi-Fi
     python hud.py --source http://192.168.1.20:8080/video   # phone IP-camera app over Wi-Fi
     python hud.py --list-cameras       # find the index of a phone connected as a webcam
     python hud.py --calibrate          # print the focal length when you stand exactly 2 m away
@@ -29,7 +30,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from render import HUDRenderer
+from render import HUDRenderer, PairingScreen
 from vision import MetricDepth, TrackManager, alerts_for, focal_from_hfov, REAL_SIZE_M
 
 HERE = Path(__file__).resolve().parent
@@ -117,26 +118,58 @@ def open_stream(url):
     return cap
 
 
+def is_blank(frame):
+    """True for a (nearly) all-black frame: what a phone-webcam driver such as DroidCam sends
+    when its PC client is not connected to the phone (black, or black with a small 'no phone'
+    icon). A real camera, even in a dark room, has sensor noise over most of the image."""
+    gray = cv2.cvtColor(cv2.resize(frame, (64, 36), interpolation=cv2.INTER_AREA),
+                        cv2.COLOR_BGR2GRAY)
+    return float(np.mean(gray < 6)) > 0.93
+
+
+NO_PICTURE_HELP = """\
+  This camera opens but sends only black frames. For a phone webcam (DroidCam) that means
+  the PC client is not connected to the phone:
+    1. Unlock the phone. If it asks "Allow USB debugging?", tick "Always allow" and tap Allow.
+       (If no prompt appears: unplug and replug the cable, or in Developer options tap
+        "Revoke USB debugging authorizations" and replug.)
+    2. Open the DroidCam app on the phone and leave it on screen.
+    3. In the DroidCam PC client choose USB, then press Start: the phone picture must show there.
+    4. Then run:  python hud.py --list-cameras   and use the index marked LIVE."""
+
+
 def list_cameras(max_index=6):
     """Print every camera Windows exposes (a phone used as a webcam appears here too)."""
     try:
         cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_ERROR)   # quiet probe failures
     except Exception:
         pass
-    found = False
+    found = blank_seen = False
     for i in range(max_index):
         cap = cv2.VideoCapture(i, cv2.CAP_DSHOW) if os.name == "nt" else cv2.VideoCapture(i)
         if cap.isOpened():
             cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
-            ok, f = cap.read()
-            if ok:
+            f, blank = None, True
+            for _ in range(15):                     # cameras often send a few dark frames on start
+                ok, img = cap.read()
+                if ok:
+                    f = img
+                    if not is_blank(img):
+                        blank = False
+                        break
+            if f is not None:
                 found = True
-                print(f"  camera {i}: best resolution {f.shape[1]}x{f.shape[0]}   ->  python hud.py --source {i}")
+                blank_seen |= blank
+                state = "NO PICTURE (black)" if blank else "LIVE"
+                print(f"  camera {i}: {f.shape[1]}x{f.shape[0]}  {state:<18}  ->  python hud.py --source {i}")
         cap.release()
     if not found:
         print("  no cameras found")
+    elif blank_seen:
+        print()
+        print(NO_PICTURE_HELP)
 
 
 # ------------------------------------------------------------------ recording
@@ -261,10 +294,37 @@ def set_fullscreen(on, disp_w, disp_h):
         cv2.resizeWindow(WINDOW, int(disp_w * 0.75), int(disp_h * 0.75))
 
 
+def wait_for_phone(source, loader, disp_w, disp_h, fullscreen):
+    """Pairing screen until the phone streams and the model is loaded. Returns (frame, fullscreen)."""
+    screen = PairingScreen(disp_w, disp_h, source.url)
+    cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+    set_fullscreen(fullscreen, disp_w, disp_h)
+    announced = False
+    while True:
+        if loader.done() and loader.exception() is not None:
+            raise loader.exception()
+        phone_ok, ai_ok = source.connected(), loader.done()
+        if phone_ok and not announced:
+            print("[HUD] phone connected")
+            announced = True
+        if phone_ok and ai_ok:
+            ok, f = source.read(0.5)
+            if ok:
+                return f, fullscreen
+        cv2.imshow(WINDOW, screen.frame(phone_ok, ai_ok, time.time()))
+        key = cv2.waitKey(60) & 0xFF
+        if key in (ord("q"), 27) or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+            return None, fullscreen
+        if key == ord("f"):
+            fullscreen = not fullscreen
+            set_fullscreen(fullscreen, disp_w, disp_h)
+
+
 # ------------------------------------------------------------------ main
 def main():
     ap = argparse.ArgumentParser(description="Helmet-style HUD on a live camera.")
-    ap.add_argument("--source", default="0", help="webcam index, video file or image")
+    ap.add_argument("--source", default="0",
+                    help="webcam index, 'phone' (phone camera via its browser), video file, image or URL")
     ap.add_argument("--model", default="auto",
                     help="YOLO weights; 'auto' = yolo26l on a GPU, yolo26s on CPU")
     ap.add_argument("--imgsz", type=int, default=0,
@@ -289,6 +349,11 @@ def main():
     ap.add_argument("--duration", type=float, default=0.0,
                     help="stop automatically after this many seconds (0 = run until Q)")
     ap.add_argument("--list-cameras", action="store_true", help="list camera indexes and exit")
+    ap.add_argument("--phone-res", default="1280x720",
+                    help="frame size the phone sends (1280x720 is smooth; 1920x1080 needs strong Wi-Fi)")
+    ap.add_argument("--phone-port", type=int, default=8443)
+    ap.add_argument("--phone-view-width", type=int, default=1280,
+                    help="width of the HUD picture sent back to the phone in HUD view")
     args = ap.parse_args()
 
     if args.list_cameras:
@@ -311,35 +376,77 @@ def main():
         disp_w, disp_h = parse_size(args.display)
 
     # ---- source
+    phone = args.source.lower() == "phone"           # phone camera through its own browser
     stream = "://" in args.source                       # phone IP-camera app or other network camera
-    live = args.source.isdigit() or stream
-    if live:
-        if stream:
-            source = LiveCamera(open_stream(args.source))   # always the newest frame: lag never builds up
-        else:
-            cw, ch = parse_size(args.camera_res)
-            source = LiveCamera(open_camera(int(args.source), cw, ch))
+    live = args.source.isdigit() or stream or phone
+    fullscreen = not args.windowed
+    if phone:
+        from phonecam import PhoneCamera
+        pw, ph = parse_size(args.phone_res)
+        source = PhoneCamera(pw, ph, port=args.phone_port, view_width=args.phone_view_width)
+        print(f"[HUD] phone camera: on the phone open  {source.url}")
+        print("      (or scan the QR code in the HUD window; phone and laptop on the same Wi-Fi)")
+        fw, fh = pw, ph
         src_fps = 30.0
     else:
-        source = FileSource(args.source)
-        src_fps = source.fps() or 30.0
-    ok, frame = source.read()
-    if not ok:
-        raise SystemExit("Could not read a frame from the source")
-    fh, fw = frame.shape[:2]
+        if live:
+            if stream:
+                source = LiveCamera(open_stream(args.source))   # newest frame always: lag never builds up
+            else:
+                cw, ch = parse_size(args.camera_res)
+                source = LiveCamera(open_camera(int(args.source), cw, ch))
+            src_fps = 30.0
+        else:
+            source = FileSource(args.source)
+            src_fps = source.fps() or 30.0
+        ok, frame = source.read()
+        if not ok:
+            raise SystemExit("Could not read a frame from the source")
+        if live and is_blank(frame):
+            t_end = time.time() + 2.0                   # give the camera a moment to start
+            while time.time() < t_end and is_blank(frame):
+                ok, nxt = source.read()
+                if not ok:
+                    break
+                frame = nxt
+            if is_blank(frame):
+                print(f"[HUD] WARNING: source {args.source} is sending black frames.")
+                print(NO_PICTURE_HELP)
+        fh, fw = frame.shape[:2]
     focal = args.focal or focal_from_hfov(fw, args.hfov)
     print(f"[HUD] source {fw}x{fh} | display {disp_w}x{disp_h} | model {weights} @ {imgsz} | "
           f"{device_label} | focal {focal:.0f} px")
 
     # ---- models
-    model = YOLO(weights)
-    from ultralytics.cfg import DEFAULT_CFG_DICT
-    # FP16 on the GPU: newer Ultralytics names it `quantize`, older releases `half`
-    precision = ({"quantize": 16} if "quantize" in DEFAULT_CFG_DICT else {"half": True}) if gpu else {}
-    track_kw = dict(persist=True, imgsz=imgsz, conf=0.15, device=device, **precision,
-                    tracker=str(HERE / "hud_tracker.yaml"), verbose=False)
-    model.track(np.zeros_like(frame), **track_kw)          # warm-up (CUDA kernels, tracker)
-    depth_model = MetricDepth() if args.depth else None
+    def load_models():
+        model = YOLO(weights)
+        from ultralytics.cfg import DEFAULT_CFG_DICT
+        # FP16 on the GPU: newer Ultralytics names it `quantize`, older releases `half`
+        precision = ({"quantize": 16} if "quantize" in DEFAULT_CFG_DICT else {"half": True}) if gpu else {}
+        track_kw = dict(persist=True, imgsz=imgsz, conf=0.15, device=device, **precision,
+                        tracker=str(HERE / "hud_tracker.yaml"), verbose=False)
+        model.track(np.zeros((fh, fw, 3), np.uint8), **track_kw)   # warm-up (CUDA kernels, tracker)
+        depth_model = MetricDepth() if args.depth else None
+        return model, track_kw, depth_model
+
+    if phone:
+        # load the AI while the pairing screen waits for the phone
+        loader_pool = ThreadPoolExecutor(max_workers=1)
+        loader = loader_pool.submit(load_models)
+        try:
+            frame, fullscreen = wait_for_phone(source, loader, disp_w, disp_h, fullscreen)
+        except BaseException:
+            source.release()
+            raise
+        finally:
+            loader_pool.shutdown(wait=True)
+        if frame is None:
+            source.release()
+            cv2.destroyAllWindows()
+            return
+        model, track_kw, depth_model = loader.result()
+    else:
+        model, track_kw, depth_model = load_models()
     detector = Detector(model, track_kw, depth_model, args.depth_every)
 
     tracks = TrackManager(model.names, focal, conf_show=args.conf)
@@ -347,9 +454,9 @@ def main():
                 ranging="DEPTH AI + OPTICAL" if depth_model else "OPTICAL ESTIMATE")
     hud = HUDRenderer(disp_w, disp_h, fw, fh, info)
 
-    cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
-    fullscreen = not args.windowed
-    set_fullscreen(fullscreen, disp_w, disp_h)
+    if not phone:                                       # the phone path opened it for pairing
+        cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+        set_fullscreen(fullscreen, disp_w, disp_h)
 
     recorder = Recorder(args.save, (disp_w, disp_h), 30.0 if live else (src_fps or 30.0),
                         realtime=live) if args.save else None
@@ -393,6 +500,12 @@ def main():
 
             if recorder:
                 recorder.write(out, now)
+            if phone:
+                source.hud_fps = stats["fps"]
+                if source.viewer_active():
+                    source.publish_hud(out)             # HUD view on the phone screen
+                if not source.connected():
+                    hud.toast("PHONE LINK LOST  ·  CHECK THE PHONE", 1.0)
 
             cv2.imshow(WINDOW, out)
             key = cv2.waitKey(1) & 0xFF
@@ -426,6 +539,9 @@ def main():
         if frame_i:
             print(f"[HUD] {frame_i} frames in {elapsed:.1f} s = {frame_i / elapsed:.1f} FPS average, "
                   f"detection {stats['infer_ms']:.0f} ms")
+        if phone:
+            print(f"[HUD] phone: {source.frames_in} camera frames received, "
+                  f"{source.hud_sent} HUD frames sent to the phone")
         pool.shutdown(wait=True, cancel_futures=True)
         source.release()
         if recorder:

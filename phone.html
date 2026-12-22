@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#02070c">
+<title>HUD Vision · Phone camera</title>
+<style>
+  :root {
+    --cyan: #46d4ff; --ice: #d6f2ff; --muted: #80acc4; --amber: #ffb200;
+    --red: #ff5050; --green: #78ffaa; --glass: rgba(4, 18, 34, .74);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; background: #000; color: var(--ice); overflow: hidden;
+    font-family: Bahnschrift, "Roboto Condensed", "Arial Narrow", system-ui, sans-serif;
+    -webkit-user-select: none; user-select: none; }
+  #cam, #hud { position: fixed; inset: 0; width: 100%; height: 100%; background: #000; }
+  #cam { object-fit: cover; }
+  #hud { object-fit: contain; display: none; }
+  body.hudview #hud { display: block; }
+
+  .frame { position: fixed; inset: 14px; pointer-events: none; }
+  .frame i { position: absolute; width: 28px; height: 28px; border: 2px solid var(--cyan);
+    opacity: .75; filter: drop-shadow(0 0 4px var(--cyan)); }
+  .frame i:nth-child(1) { left: 0; top: 0; border-right: 0; border-bottom: 0; }
+  .frame i:nth-child(2) { right: 0; top: 0; border-left: 0; border-bottom: 0; }
+  .frame i:nth-child(3) { left: 0; bottom: 0; border-right: 0; border-top: 0; }
+  .frame i:nth-child(4) { right: 0; bottom: 0; border-left: 0; border-top: 0; }
+  body.hudview .frame { display: none; }
+
+  .bar { position: fixed; left: 0; right: 0; top: 0; display: flex; align-items: center; gap: 14px;
+    padding: max(14px, env(safe-area-inset-top)) 22px 22px; font-size: 13px; letter-spacing: .16em;
+    text-transform: uppercase; background: linear-gradient(rgba(0,0,0,.7), rgba(0,0,0,0)); }
+  .bar b { color: var(--cyan); font-weight: 600; letter-spacing: .22em; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--amber);
+    box-shadow: 0 0 10px var(--amber); flex: none; }
+  .dot.ok { background: var(--green); box-shadow: 0 0 10px var(--green); }
+  .dot.bad { background: var(--red); box-shadow: 0 0 10px var(--red); animation: blink 1s infinite; }
+  @keyframes blink { 50% { opacity: .25; } }
+  #state { color: var(--ice); }
+  #rates { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+  .controls { position: fixed; left: 0; right: 0; bottom: 0; display: flex; justify-content: center;
+    gap: 12px; padding: 22px 16px max(16px, env(safe-area-inset-bottom));
+    background: linear-gradient(rgba(0,0,0,0), rgba(0,0,0,.7)); transition: opacity .35s; }
+  button { font: inherit; font-size: 14px; font-weight: 600; letter-spacing: .18em; text-transform: uppercase;
+    color: var(--ice); background: var(--glass); border: 1px solid rgba(70,212,255,.55);
+    padding: 14px 22px; border-radius: 3px; min-width: 156px; }
+  button:active { background: rgba(70,212,255,.22); }
+  button.hot { border-color: var(--cyan); box-shadow: inset 0 0 18px rgba(70,212,255,.28); }
+  body.hudview .bar, body.hudview .controls { opacity: 0; pointer-events: none; transition: opacity .35s; }
+  body.hudview.ui .bar, body.hudview.ui .controls { opacity: 1; pointer-events: auto; }
+
+  .card { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(88vw, 520px);
+    padding: 26px 26px 22px; background: var(--glass); border: 1px solid rgba(70,212,255,.45);
+    backdrop-filter: blur(6px); text-align: left; display: none; }
+  .card.show { display: block; }
+  .card h1 { font-size: 18px; letter-spacing: .2em; text-transform: uppercase; color: var(--cyan); margin-bottom: 12px; }
+  .card p { font-size: 15px; line-height: 1.5; color: var(--ice); margin-bottom: 16px; }
+  .card button { width: 100%; }
+  #turn { position: fixed; left: 50%; bottom: 96px; transform: translateX(-50%); font-size: 13px;
+    letter-spacing: .16em; text-transform: uppercase; color: var(--amber); background: var(--glass);
+    padding: 9px 14px; border: 1px solid rgba(255,178,0,.45); display: none; white-space: nowrap; }
+  @media (orientation: portrait) { body.live:not(.hudview) #turn { display: block; } }
+</style>
+</head>
+<body>
+<video id="cam" playsinline muted autoplay></video>
+<img id="hud" alt="">
+<div class="frame"><i></i><i></i><i></i><i></i></div>
+
+<div class="bar">
+  <span class="dot" id="dot"></span>
+  <b>HUD LINK</b>
+  <span id="state">Starting camera</span>
+  <span id="rates"></span>
+</div>
+
+<div id="turn">Turn the phone sideways for the full view</div>
+
+<div class="controls" id="controls">
+  <button id="viewBtn" class="hot">HUD view</button>
+</div>
+
+<div class="card" id="card">
+  <h1 id="cardTitle">Camera</h1>
+  <p id="cardText"></p>
+  <button id="cardBtn">Start camera</button>
+</div>
+
+<script>
+"use strict";
+const W = __W__, H = __H__, Q = __Q__;            // filled in by the laptop
+const KEY = new URLSearchParams(location.search).get("k") || "";
+const SID = Math.random().toString(36).slice(2, 10);
+const MAX_INFLIGHT = 2, MIN_GAP_MS = 1000 / 30;
+
+const $ = (id) => document.getElementById(id);
+const cam = $("cam"), hudImg = $("hud");
+const canvas = document.createElement("canvas");
+canvas.width = W; canvas.height = H;
+const ctx = canvas.getContext("2d", { alpha: false });
+
+let stream = null, pumping = false, inflight = 0, n = 0, lastSend = 0, lastOk = 0, failUntil = 0;
+let txFps = 0, lastTxT = 0, hudFps = 0, wakeLock = null, hudView = false, hudSeq = 0, uiTimer = 0;
+
+function setState(text, kind) {
+  $("state").textContent = text;
+  $("dot").className = "dot" + (kind ? " " + kind : "");
+}
+
+function showCard(title, text, button, onClick) {
+  $("cardTitle").textContent = title;
+  $("cardText").textContent = text;
+  const b = $("cardBtn");
+  b.style.display = button ? "" : "none";
+  b.textContent = button || "";
+  b.onclick = onClick || null;
+  $("card").classList.add("show");
+}
+const hideCard = () => $("card").classList.remove("show");
+
+// ------------------------------------------------------------------ camera
+async function startCamera() {
+  if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showCard("Use the secure link",
+      "The camera only works on the https:// link shown on the laptop. Scan the QR code again.");
+    setState("No camera access", "bad");
+    return;
+  }
+  try {
+    hideCard();
+    setState("Starting camera");
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 },
+               height: { ideal: 1080 }, frameRate: { ideal: 30, max: 30 } }
+    });
+    cam.srcObject = stream;
+    await cam.play();
+    document.body.classList.add("live");
+    stream.getVideoTracks()[0].addEventListener("ended", () => {
+      setState("Camera stopped", "bad");
+      showCard("Camera stopped", "The phone stopped the camera.", "Restart camera", startCamera);
+    });
+    keepAwake();
+    if (!pumping) { pumping = true; pump(); }
+  } catch (e) {
+    const denied = e && (e.name === "NotAllowedError" || e.name === "SecurityError");
+    setState(denied ? "Camera blocked" : "Camera error", "bad");
+    showCard(denied ? "Allow the camera" : "Camera problem",
+      denied ? "Camera permission was refused. Tap the icon left of the address, open Permissions, "
+               + "set Camera to Allow, then tap Try again."
+             : "The camera could not start (" + (e && e.name || e) + "). Close other apps that use the camera, then try again.",
+      "Try again", startCamera);
+  }
+}
+
+// one callback per new camera frame where supported, else per screen refresh
+function pump() {
+  const next = () => { grab(); pump(); };
+  if ("requestVideoFrameCallback" in cam) cam.requestVideoFrameCallback(next);
+  else requestAnimationFrame(next);
+}
+
+function grab() {
+  const now = performance.now();
+  if (inflight >= MAX_INFLIGHT || now - lastSend < MIN_GAP_MS || now < failUntil) return;
+  const vw = cam.videoWidth, vh = cam.videoHeight;
+  if (!vw || !vh) return;
+  // fill a fixed W x H landscape frame (centre crop), whatever way the phone is held
+  const s = Math.max(W / vw, H / vh), sw = W / s, sh = H / s;
+  ctx.drawImage(cam, (vw - sw) / 2, (vh - sh) / 2, sw, sh, 0, 0, W, H);
+  lastSend = now;
+  inflight++;
+  const id = n++;
+  canvas.toBlob((blob) => {
+    if (!blob) { inflight--; return; }
+    fetch("frame?k=" + encodeURIComponent(KEY) + "&s=" + SID + "&n=" + id,
+          { method: "POST", body: blob, headers: { "Content-Type": "image/jpeg" }, cache: "no-store" })
+      .then((r) => { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+      .then((j) => {
+        const t = performance.now();
+        if (lastTxT) { const f = 1000 / Math.max(t - lastTxT, 1); txFps = txFps ? 0.85 * txFps + 0.15 * f : f; }
+        lastTxT = t; lastOk = t; hudFps = j.hud_fps || 0;
+      })
+      .catch(() => { failUntil = performance.now() + 600; })
+      .finally(() => { inflight--; });
+  }, "image/jpeg", Q);
+}
+
+setInterval(() => {
+  if (!stream) return;
+  const live = performance.now() - lastOk < 1500;
+  if (live) {
+    setState("Streaming to laptop", "ok");
+    $("rates").textContent = "CAM " + txFps.toFixed(0) + " FPS  ·  HUD " + hudFps.toFixed(0) + " FPS";
+  } else {
+    setState("Laptop not reachable", "bad");
+    $("rates").textContent = "is the HUD running?";
+    txFps = 0; lastTxT = 0;
+  }
+}, 500);
+
+async function keepAwake() {
+  try {
+    if ("wakeLock" in navigator && !wakeLock) {
+      wakeLock = await navigator.wakeLock.request("screen");
+      wakeLock.addEventListener("release", () => { wakeLock = null; });
+    }
+  } catch (e) { /* not critical */ }
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  keepAwake();
+  const track = stream && stream.getVideoTracks()[0];
+  if (stream && (!track || track.readyState === "ended")) startCamera();
+});
+
+// ------------------------------------------------------------------ HUD view on the phone
+async function hudLoop() {
+  while (hudView) {
+    try {
+      const r = await fetch("hud.jpg?k=" + encodeURIComponent(KEY) + "&after=" + hudSeq, { cache: "no-store" });
+      if (r.status === 200) {
+        hudSeq = parseInt(r.headers.get("X-Seq") || "0", 10);
+        const url = URL.createObjectURL(await r.blob());
+        const old = hudImg.src;
+        hudImg.src = url;
+        try { await hudImg.decode(); } catch (e) { /* show anyway */ }
+        if (old && old.startsWith("blob:")) URL.revokeObjectURL(old);
+      } else if (r.status !== 204) {
+        await new Promise((res) => setTimeout(res, 500));
+      }
+    } catch (e) {
+      await new Promise((res) => setTimeout(res, 500));
+    }
+  }
+}
+
+async function setHudView(on) {
+  if (on === hudView) return;
+  hudView = on;
+  document.body.classList.toggle("hudview", on);
+  $("viewBtn").textContent = on ? "Camera view" : "HUD view";
+  if (on) {
+    hudSeq = 0;
+    try { await document.documentElement.requestFullscreen({ navigationUI: "hide" }); } catch (e) {}
+    try { await screen.orientation.lock("landscape"); } catch (e) {}
+    flashUI();
+    hudLoop();
+  } else {
+    try { screen.orientation.unlock(); } catch (e) {}
+    if (document.fullscreenElement) { try { await document.exitFullscreen(); } catch (e) {} }
+  }
+}
+
+function flashUI() {
+  document.body.classList.add("ui");
+  clearTimeout(uiTimer);
+  uiTimer = setTimeout(() => document.body.classList.remove("ui"), 3000);
+}
+
+$("viewBtn").addEventListener("click", (e) => { e.stopPropagation(); setHudView(!hudView); });
+document.addEventListener("click", () => { if (hudView) flashUI(); });
+document.addEventListener("fullscreenchange", () => {
+  if (!document.fullscreenElement && hudView) setHudView(false);   // back gesture leaves HUD view
+});
+
+// ------------------------------------------------------------------ go
+if (!KEY) {
+  showCard("Use the laptop's link", "This page needs the exact link shown on the laptop. Scan its QR code again.");
+  setState("No key", "bad");
+} else {
+  startCamera();
+  if (new URLSearchParams(location.search).get("view") === "hud") setHudView(true);
+}
+</script>
+</body>
+</html>

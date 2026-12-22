@@ -3,6 +3,7 @@ opencv-python
 lap                   # tracker assignment
 numpy
 pillow                # TrueType text rendering for the HUD
+cryptography          # HTTPS certificate for --source phone
 torch                 # for an NVIDIA GPU install the CUDA build: see README
 torchvision
 # for --depth (Depth Anything V2 metric):
