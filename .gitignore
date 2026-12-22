@@ -8,3 +8,4 @@ __pycache__/
 hud_*.png
 # phone link: self-signed HTTPS certificate and private key (made on first use)
 .phonecam/
+*.engine

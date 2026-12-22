@@ -37,8 +37,7 @@
   .dot.ok { background: var(--green); box-shadow: 0 0 10px var(--green); }
   .dot.bad { background: var(--red); box-shadow: 0 0 10px var(--red); animation: blink 1s infinite; }
   @keyframes blink { 50% { opacity: .25; } }
-  #state { color: var(--ice); }
-  #rates { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+  #rates { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; }
 
   .controls { position: fixed; left: 0; right: 0; bottom: 0; display: flex; justify-content: center;
     gap: 12px; padding: 22px 16px max(16px, env(safe-area-inset-bottom));
@@ -53,10 +52,10 @@
 
   .card { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(88vw, 520px);
     padding: 26px 26px 22px; background: var(--glass); border: 1px solid rgba(70,212,255,.45);
-    backdrop-filter: blur(6px); text-align: left; display: none; }
+    backdrop-filter: blur(6px); display: none; }
   .card.show { display: block; }
   .card h1 { font-size: 18px; letter-spacing: .2em; text-transform: uppercase; color: var(--cyan); margin-bottom: 12px; }
-  .card p { font-size: 15px; line-height: 1.5; color: var(--ice); margin-bottom: 16px; }
+  .card p { font-size: 15px; line-height: 1.5; margin-bottom: 16px; }
   .card button { width: 100%; }
   #turn { position: fixed; left: 50%; bottom: 96px; transform: translateX(-50%); font-size: 13px;
     letter-spacing: .16em; text-transform: uppercase; color: var(--amber); background: var(--glass);
@@ -66,7 +65,7 @@
 </head>
 <body>
 <video id="cam" playsinline muted autoplay></video>
-<img id="hud" alt="">
+<canvas id="hud"></canvas>
 <div class="frame"><i></i><i></i><i></i><i></i></div>
 
 <div class="bar">
@@ -78,7 +77,7 @@
 
 <div id="turn">Turn the phone sideways for the full view</div>
 
-<div class="controls" id="controls">
+<div class="controls">
   <button id="viewBtn" class="hot">HUD view</button>
 </div>
 
@@ -90,25 +89,29 @@
 
 <script>
 "use strict";
-const W = __W__, H = __H__, Q = __Q__;            // filled in by the laptop
-const KEY = new URLSearchParams(location.search).get("k") || "";
-const SID = Math.random().toString(36).slice(2, 10);
-const MAX_INFLIGHT = 2, MIN_GAP_MS = 1000 / 30;
+const W = __W__, H = __H__, BITRATE = __BITRATE__;      // filled in by the laptop
+const PARAMS = new URLSearchParams(location.search);
+const KEY = PARAMS.get("k") || "";
+const FORCE = PARAMS.get("codec");                      // troubleshooting: h264 | vp8 | jpeg
+const CAM_JPEG = 1, CAM_VIDEO = 2, HUD_VIDEO = 3, HUD_JPEG = 4;
+const FPS = 30, KEY_EVERY = 4 * FPS, MAX_BUFFERED = 160000;
 
 const $ = (id) => document.getElementById(id);
-const cam = $("cam"), hudImg = $("hud");
+const cam = $("cam"), hud = $("hud"), hctx = hud.getContext("2d");
 const canvas = document.createElement("canvas");
 canvas.width = W; canvas.height = H;
 const ctx = canvas.getContext("2d", { alpha: false });
 
-let stream = null, pumping = false, inflight = 0, n = 0, lastSend = 0, lastOk = 0, failUntil = 0;
-let txFps = 0, lastTxT = 0, hudFps = 0, wakeLock = null, hudView = false, hudSeq = 0, uiTimer = 0;
+let stream = null, pumping = false, ws = null, wsOpen = false;
+let mode = null, label = "", encoder = null, encCfg = null, needKey = true, frameNo = 0, lastGrab = 0;
+let jpegBusy = false, sentBytes = 0, sentFrames = 0, upMbps = 0, camFps = 0;
+let stats = { hud_fps: 0, det_ms: 0, rx_fps: 0 }, lastStats = 0;
+let wakeLock = null, hudView = false, hudDecoder = null, hudNeedKey = true, hudJpegOnly = false, uiTimer = 0;
 
 function setState(text, kind) {
   $("state").textContent = text;
   $("dot").className = "dot" + (kind ? " " + kind : "");
 }
-
 function showCard(title, text, button, onClick) {
   $("cardTitle").textContent = title;
   $("cardText").textContent = text;
@@ -119,6 +122,86 @@ function showCard(title, text, button, onClick) {
   $("card").classList.add("show");
 }
 const hideCard = () => $("card").classList.remove("show");
+
+// ------------------------------------------------------------------ choose the camera codec
+// hardware H.264 first: tiny bandwidth, almost no phone CPU. Then VP8, then JPEG images.
+async function pickCodec() {
+  if (FORCE === "jpeg" || !("VideoEncoder" in window)) return { mode: "jpeg", label: "JPEG" };
+  const level = W * H > 921600 ? "28" : "1F";
+  const tries = [];
+  if (FORCE !== "vp8") {
+    for (const hw of ["prefer-hardware", "no-preference"])
+      for (const p of ["42E0", "4D40", "6400"])
+        tries.push({ mode: "h264", codec: "avc1." + p + level, hw, extra: { avc: { format: "annexb" } } });
+  }
+  if (FORCE !== "h264") tries.push({ mode: "vp8", codec: "vp8", hw: "no-preference", extra: {} });
+  for (const t of tries) {
+    const cfg = Object.assign({ codec: t.codec, width: W, height: H, bitrate: BITRATE, framerate: FPS,
+      latencyMode: "realtime", hardwareAcceleration: t.hw }, t.extra);
+    try {
+      const r = await VideoEncoder.isConfigSupported(cfg);
+      if (r.supported) {
+        const hwTag = t.hw === "prefer-hardware" ? " HW" : "";
+        return { mode: t.mode, cfg: r.config, label: (t.mode === "h264" ? "H.264" : "VP8") + hwTag };
+      }
+    } catch (e) { /* try the next one */ }
+  }
+  return { mode: "jpeg", label: "JPEG" };
+}
+
+function makeEncoder() {
+  if (encoder) { try { encoder.close(); } catch (e) {} }
+  encoder = new VideoEncoder({
+    output: (chunk) => {
+      if (!wsOpen) return;
+      const buf = new Uint8Array(2 + chunk.byteLength);
+      buf[0] = CAM_VIDEO; buf[1] = chunk.type === "key" ? 1 : 0;
+      chunk.copyTo(buf.subarray(2));
+      ws.send(buf);
+      sentBytes += buf.length;
+    },
+    error: (e) => { console.warn("encoder", e); setTimeout(makeEncoder, 300); }
+  });
+  encoder.configure(encCfg);
+  needKey = true;
+}
+
+// ------------------------------------------------------------------ link to the laptop
+function connect() {
+  const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws?k=" + encodeURIComponent(KEY);
+  ws = new WebSocket(url);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => {
+    wsOpen = true; needKey = true;
+    ws.send(JSON.stringify({ t: "hello", codec: mode, label }));
+    if (hudView) sendView();
+  };
+  ws.onclose = () => { wsOpen = false; setTimeout(connect, 1000); };
+  ws.onerror = () => {};
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === "string") {
+      const m = JSON.parse(ev.data);
+      if (m.t === "stats") { stats = m; lastStats = performance.now(); }
+      else if (m.t === "key") needKey = true;
+      else if (m.t === "hudcfg") configureHudDecoder(m);
+      return;
+    }
+    const b = new Uint8Array(ev.data);
+    if (!hudView) return;
+    if (b[0] === HUD_VIDEO) {
+      if (!hudDecoder || hudDecoder.state !== "configured") return;
+      if (hudNeedKey && !b[1]) { askHudKey(); return; }    // a decoder must start on a keyframe
+      hudNeedKey = false;
+      try {
+        hudDecoder.decode(new EncodedVideoChunk({ type: b[1] ? "key" : "delta",
+          timestamp: performance.now() * 1000, data: b.subarray(2) }));
+      } catch (e) { askHudKey(); }
+    } else if (b[0] === HUD_JPEG) {
+      createImageBitmap(new Blob([b.subarray(2)], { type: "image/jpeg" }))
+        .then((bmp) => { drawHud(bmp, bmp.width, bmp.height); bmp.close(); }).catch(() => {});
+    }
+  };
+}
 
 // ------------------------------------------------------------------ camera
 async function startCamera() {
@@ -133,8 +216,8 @@ async function startCamera() {
     setState("Starting camera");
     stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
-      video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 },
-               height: { ideal: 1080 }, frameRate: { ideal: 30, max: 30 } }
+      video: { facingMode: { ideal: "environment" }, width: { ideal: W }, height: { ideal: H },
+               frameRate: { ideal: FPS, max: FPS } }
     });
     cam.srcObject = stream;
     await cam.play();
@@ -144,6 +227,12 @@ async function startCamera() {
       showCard("Camera stopped", "The phone stopped the camera.", "Restart camera", startCamera);
     });
     keepAwake();
+    if (!mode) {
+      const pick = await pickCodec();
+      mode = pick.mode; label = pick.label; encCfg = pick.cfg || null;
+      if (mode !== "jpeg") makeEncoder();
+      connect();
+    }
     if (!pumping) { pumping = true; pump(); }
   } catch (e) {
     const denied = e && (e.name === "NotAllowedError" || e.name === "SecurityError");
@@ -165,42 +254,53 @@ function pump() {
 
 function grab() {
   const now = performance.now();
-  if (inflight >= MAX_INFLIGHT || now - lastSend < MIN_GAP_MS || now < failUntil) return;
+  if (!wsOpen || now - lastGrab < 1000 / FPS - 4) return;
+  // the network is behind: skip this frame *before* encoding, so delay never builds up
+  if (ws.bufferedAmount > MAX_BUFFERED) return;
   const vw = cam.videoWidth, vh = cam.videoHeight;
   if (!vw || !vh) return;
+  if (mode === "jpeg") { if (jpegBusy) return; }
+  else if (!encoder || encoder.state !== "configured" || encoder.encodeQueueSize > 1) return;
+  lastGrab = now;
   // fill a fixed W x H landscape frame (centre crop), whatever way the phone is held
   const s = Math.max(W / vw, H / vh), sw = W / s, sh = H / s;
   ctx.drawImage(cam, (vw - sw) / 2, (vh - sh) / 2, sw, sh, 0, 0, W, H);
-  lastSend = now;
-  inflight++;
-  const id = n++;
-  canvas.toBlob((blob) => {
-    if (!blob) { inflight--; return; }
-    fetch("frame?k=" + encodeURIComponent(KEY) + "&s=" + SID + "&n=" + id,
-          { method: "POST", body: blob, headers: { "Content-Type": "image/jpeg" }, cache: "no-store" })
-      .then((r) => { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
-      .then((j) => {
-        const t = performance.now();
-        if (lastTxT) { const f = 1000 / Math.max(t - lastTxT, 1); txFps = txFps ? 0.85 * txFps + 0.15 * f : f; }
-        lastTxT = t; lastOk = t; hudFps = j.hud_fps || 0;
-      })
-      .catch(() => { failUntil = performance.now() + 600; })
-      .finally(() => { inflight--; });
-  }, "image/jpeg", Q);
+  sentFrames++;
+  if (mode === "jpeg") {
+    jpegBusy = true;
+    canvas.toBlob(async (blob) => {
+      try {
+        if (blob && wsOpen) {
+          const data = new Uint8Array(await blob.arrayBuffer());
+          const buf = new Uint8Array(2 + data.length);
+          buf[0] = CAM_JPEG; buf.set(data, 2);
+          ws.send(buf); sentBytes += buf.length;
+        }
+      } finally { jpegBusy = false; }
+    }, "image/jpeg", 0.8);
+    return;
+  }
+  const vf = new VideoFrame(canvas, { timestamp: Math.round(now * 1000) });
+  const key = needKey || frameNo % KEY_EVERY === 0;
+  needKey = false; frameNo++;
+  try { encoder.encode(vf, { keyFrame: key }); } catch (e) { needKey = true; }
+  vf.close();
 }
 
+let lastTick = performance.now();
 setInterval(() => {
+  const t = performance.now(), dt = (t - lastTick) / 1000; lastTick = t;
+  camFps = sentFrames / dt; upMbps = sentBytes * 8 / dt / 1e6; sentFrames = 0; sentBytes = 0;
   if (!stream) return;
-  const live = performance.now() - lastOk < 1500;
-  if (live) {
-    setState("Streaming to laptop", "ok");
-    $("rates").textContent = "CAM " + txFps.toFixed(0) + " FPS  ·  HUD " + hudFps.toFixed(0) + " FPS";
+  if (wsOpen && t - lastStats < 1500) {
+    setState("Streaming · " + label, "ok");
+    $("rates").textContent = "CAM " + camFps.toFixed(0) + " FPS · " + upMbps.toFixed(1) + " Mbps  ·  HUD "
+      + (stats.hud_fps || 0).toFixed(0) + " FPS · AI " + (stats.det_ms || 0) + " ms";
   } else {
-    setState("Laptop not reachable", "bad");
+    setState(wsOpen ? "Waiting for the laptop" : "Laptop not reachable", "bad");
     $("rates").textContent = "is the HUD running?";
-    txFps = 0; lastTxT = 0;
   }
-}, 500);
+}, 1000);
 
 async function keepAwake() {
   try {
@@ -213,29 +313,47 @@ async function keepAwake() {
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") return;
   keepAwake();
+  needKey = true;
   const track = stream && stream.getVideoTracks()[0];
   if (stream && (!track || track.readyState === "ended")) startCamera();
 });
 
 // ------------------------------------------------------------------ HUD view on the phone
-async function hudLoop() {
-  while (hudView) {
-    try {
-      const r = await fetch("hud.jpg?k=" + encodeURIComponent(KEY) + "&after=" + hudSeq, { cache: "no-store" });
-      if (r.status === 200) {
-        hudSeq = parseInt(r.headers.get("X-Seq") || "0", 10);
-        const url = URL.createObjectURL(await r.blob());
-        const old = hudImg.src;
-        hudImg.src = url;
-        try { await hudImg.decode(); } catch (e) { /* show anyway */ }
-        if (old && old.startsWith("blob:")) URL.revokeObjectURL(old);
-      } else if (r.status !== 204) {
-        await new Promise((res) => setTimeout(res, 500));
-      }
-    } catch (e) {
-      await new Promise((res) => setTimeout(res, 500));
-    }
+function drawHud(src, w, h) {
+  if (hud.width !== w || hud.height !== h) { hud.width = w; hud.height = h; }
+  hctx.drawImage(src, 0, 0, w, h);
+}
+
+let lastHudKeyAsk = 0;
+function askHudKey() {
+  const t = performance.now();
+  if (wsOpen && t - lastHudKeyAsk > 500) { lastHudKeyAsk = t; ws.send(JSON.stringify({ t: "hudkey" })); }
+}
+
+async function configureHudDecoder(m) {
+  if (hudJpegOnly) return;
+  try {
+    const cfg = { codec: m.codec, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" };
+    let ok = (await VideoDecoder.isConfigSupported(cfg)).supported;
+    if (!ok) { cfg.hardwareAcceleration = "no-preference"; ok = (await VideoDecoder.isConfigSupported(cfg)).supported; }
+    if (!ok) throw new Error("unsupported " + m.codec);
+    if (hudDecoder) { try { hudDecoder.close(); } catch (e) {} }
+    hudDecoder = new VideoDecoder({
+      output: (frame) => { drawHud(frame, frame.displayWidth, frame.displayHeight); frame.close(); },
+      error: () => { hudDecoder = null; askHudKey(); }
+    });
+    hudDecoder.configure(cfg);
+    hudNeedKey = true;
+  } catch (e) {
+    hudJpegOnly = true;                      // this phone cannot decode it: ask for JPEG instead
+    sendView();
   }
+}
+
+function sendView() {
+  if (!wsOpen) return;
+  const canDecode = "VideoDecoder" in window && !hudJpegOnly;
+  ws.send(JSON.stringify({ t: "view", on: hudView, codec: canDecode ? "h264" : "jpeg" }));
 }
 
 async function setHudView(on) {
@@ -243,12 +361,11 @@ async function setHudView(on) {
   hudView = on;
   document.body.classList.toggle("hudview", on);
   $("viewBtn").textContent = on ? "Camera view" : "HUD view";
+  sendView();
   if (on) {
-    hudSeq = 0;
     try { await document.documentElement.requestFullscreen({ navigationUI: "hide" }); } catch (e) {}
     try { await screen.orientation.lock("landscape"); } catch (e) {}
     flashUI();
-    hudLoop();
   } else {
     try { screen.orientation.unlock(); } catch (e) {}
     if (document.fullscreenElement) { try { await document.exitFullscreen(); } catch (e) {} }
@@ -273,7 +390,7 @@ if (!KEY) {
   setState("No key", "bad");
 } else {
   startCamera();
-  if (new URLSearchParams(location.search).get("view") === "hud") setHudView(true);
+  if (PARAMS.get("view") === "hud") setHudView(true);
 }
 </script>
 </body>

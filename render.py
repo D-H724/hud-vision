@@ -214,9 +214,26 @@ class HUDRenderer:
         # Similar aspect ratios (e.g. 16:9 camera on a 16:10 screen): fill the visor, trimming a
         # thin edge. Very different ones (portrait video): letterbox so nothing is hidden.
         cover = abs((disp_w / disp_h) / (cam_w / cam_h) - 1.0) <= 0.15
-        self.fit = (max if cover else min)(disp_w / cam_w, disp_h / cam_h)
-        self.sw, self.sh = int(round(cam_w * self.fit)), int(round(cam_h * self.fit))
-        self.ox, self.oy = (disp_w - self.sw) // 2, (disp_h - self.sh) // 2   # negative = cropped
+        fit = (max if cover else min)(disp_w / cam_w, disp_h / cam_h)
+        if cover:
+            # only the visible part of the camera image is scaled, straight to the display size
+            cw, ch = min(cam_w, int(round(disp_w / fit))), min(cam_h, int(round(disp_h / fit)))
+            self.crop = ((cam_w - cw) // 2, (cam_h - ch) // 2, cw, ch)
+            self.fx, self.fy = disp_w / cw, disp_h / ch
+            self.ox, self.oy = -self.crop[0] * self.fx, -self.crop[1] * self.fy
+            self.dst = (0, 0, disp_w, disp_h)
+        else:
+            sw, sh = int(round(cam_w * fit)), int(round(cam_h * fit))
+            self.crop = (0, 0, cam_w, cam_h)
+            self.fx, self.fy = sw / cam_w, sh / cam_h
+            self.ox, self.oy = (disp_w - sw) // 2, (disp_h - sh) // 2
+            self.dst = (self.ox, self.oy, sw, sh)
+        # full-size work buffers, reused every frame: a fresh 7 MB image costs ~2.5 ms in page faults
+        self.base = np.zeros((disp_h, disp_w, 3), np.uint8)
+        self.layer = np.empty_like(self.base)
+        self.glow = np.empty_like(self.base)
+        self.half = np.empty((disp_h // 2, disp_w // 2, 3), np.uint8)
+        self.quarter = np.empty((disp_h // 4, disp_w // 4, 3), np.uint8)
         self.info = system_info
         self.fonts = Fonts(self.u)
         self.text = TextLayer(self.fonts, self.u)
@@ -236,8 +253,8 @@ class HUDRenderer:
 
     def to_disp(self, box):
         x1, y1, x2, y2 = box
-        f, ox, oy = self.fit, self.ox, self.oy
-        return int(x1 * f + ox), int(y1 * f + oy), int(x2 * f + ox), int(y2 * f + oy)
+        fx, fy, ox, oy = self.fx, self.fy, self.ox, self.oy
+        return int(x1 * fx + ox), int(y1 * fy + oy), int(x2 * fx + ox), int(y2 * fy + oy)
 
     def show_hints(self, seconds=8.0):
         self.hint_until = time.time() + seconds
@@ -402,17 +419,18 @@ class HUDRenderer:
     def render(self, frame, visible, primary, alerts, stats, now, filter_priority=False,
                depth_map=None, recording=False):
         W, H = self.W, self.H
-        base = cv2.resize(frame, (self.sw, self.sh), interpolation=cv2.INTER_LINEAR)
-        if (self.sw, self.sh) == (W, H):
-            out = base
-        else:
-            out = np.zeros((H, W, 3), np.uint8)
-            sx0, sy0, dx0, dy0 = max(0, -self.ox), max(0, -self.oy), max(0, self.ox), max(0, self.oy)
-            cw, ch = min(self.sw - sx0, W - dx0), min(self.sh - sy0, H - dy0)
-            out[dy0:dy0 + ch, dx0:dx0 + cw] = base[sy0:sy0 + ch, sx0:sx0 + cw]
-        out = cv2.multiply(out, self.visor, scale=1 / 255.0)
+        x0, y0, cw, ch = self.crop
+        dx, dy, dw, dh = self.dst
+        src = frame[y0:y0 + ch, x0:x0 + cw]
+        if (dw, dh) == (W, H):
+            cv2.resize(src, (W, H), dst=self.base, interpolation=cv2.INTER_LINEAR)
+        else:                                           # letterbox: clear the bars too
+            self.base.fill(0)
+            self.base[dy:dy + dh, dx:dx + dw] = cv2.resize(src, (dw, dh), interpolation=cv2.INTER_LINEAR)
+        out = cv2.multiply(self.base, self.visor, dst=self.base, scale=1 / 255.0)
 
-        hud = self.static.copy()
+        hud = self.layer
+        np.copyto(hud, self.static)
         boot = ease_out((now - self.start) / 1.1)
 
         shown = [t for t in visible if not (filter_priority and t.category == OBJECT)]
@@ -451,11 +469,14 @@ class HUDRenderer:
                 if 0 <= x < W:
                     cv2.line(hud, (x, 0), (x, H), sc(CYAN, 0.9 * (1 - boot)), self.S(2))
 
-        # bloom: blur a quarter-size copy of the light layer and add it back
-        small = cv2.resize(hud, (W // 4, H // 4), interpolation=cv2.INTER_AREA)
-        glow = cv2.resize(cv2.GaussianBlur(small, (0, 0), 2.2), (W, H), interpolation=cv2.INTER_LINEAR)
-        out = cv2.add(out, hud)
-        out = cv2.addWeighted(out, 1.0, glow, 1.1, 0)
+        # bloom: blur a quarter-size copy of the light layer and add it back. Two exact halvings
+        # take OpenCV's fast path (~6x faster than one quarter-size INTER_AREA, same result).
+        cv2.resize(hud, self.half.shape[1::-1], dst=self.half, interpolation=cv2.INTER_AREA)
+        cv2.resize(self.half, self.quarter.shape[1::-1], dst=self.quarter, interpolation=cv2.INTER_AREA)
+        cv2.GaussianBlur(self.quarter, (0, 0), 2.2, dst=self.quarter)
+        cv2.resize(self.quarter, (W, H), dst=self.glow, interpolation=cv2.INTER_LINEAR)
+        cv2.addWeighted(hud, 1.0, self.glow, 1.1, 0, dst=self.glow)     # light + its glow
+        out = cv2.add(out, self.glow)       # a new image: it is handed to other threads
 
         if top_level == HIGH:
             pulse = 0.5 + 0.5 * math.sin(now * 2 * math.pi * 1.4)
@@ -610,11 +631,18 @@ class HUDRenderer:
                       "SemiBold Condensed", "ra", track=1, stroke=2, alpha=boot)
         self.text.add(xr, y + S(64), f"RANGING  ·  {self.info['ranging']}", 13, MUTED, "SemiBold",
                       "ra", track=2, stroke=2, alpha=boot)
+        row = y + S(88)
+        link = stats.get("link")
+        if link:                                        # phone camera: codec and incoming frame rate
+            text, ok = link
+            self.text.add(xr, row, text, 13, MUTED if ok else AMBER, "SemiBold", "ra", track=2, stroke=2,
+                          alpha=boot)
+            row += S(22)
         if recording:                                   # own row, below the telemetry block
             on = int(now * 2) % 2 == 0
-            self.text.add(xr, y + S(88), "REC", 14, RED, "SemiBold", "ra", track=2, stroke=2)
+            self.text.add(xr, row, "REC", 14, RED, "SemiBold", "ra", track=2, stroke=2)
             if on:
-                cv2.circle(hud, (xr - S(52), y + S(95)), S(6), RED, -1, cv2.LINE_AA)
+                cv2.circle(hud, (xr - S(52), row + S(7)), S(6), RED, -1, cv2.LINE_AA)
 
     def _draw_primary_panel(self, out, hud, t, now, boot, rect):
         S = self.S

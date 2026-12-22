@@ -4,7 +4,10 @@ lap                   # tracker assignment
 numpy
 pillow                # TrueType text rendering for the HUD
 cryptography          # HTTPS certificate for --source phone
+av                    # H.264 video for --source phone (decode phone camera, NVENC HUD view)
 torch                 # for an NVIDIA GPU install the CUDA build: see README
 torchvision
+# optional, NVIDIA GPU: ~3x faster AI with  python hud.py --engine build  (match your CUDA: cu13 / cu12)
+# tensorrt-cu13
 # for --depth (Depth Anything V2 metric):
 transformers

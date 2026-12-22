@@ -20,6 +20,7 @@ Keys: Q/Esc quit, F fullscreen, O filter (all / priority only), S snapshot,
       D depth view, H show key help
 """
 import argparse
+import math
 import os
 import queue
 import threading
@@ -78,10 +79,14 @@ class FileSource:
         self.cap = None if self.image is not None else cv2.VideoCapture(path)
         if self.image is None and not self.cap.isOpened():
             raise SystemExit(f"Could not open source {path}")
+        self.next_t = 0.0
 
     def read(self):
         if self.image is not None:
-            time.sleep(1 / 30)
+            # an image plays like a 30 FPS camera: wait only for the rest of the frame interval
+            now = time.perf_counter()
+            self.next_t = max(self.next_t + 1 / 30, now)
+            time.sleep(max(0.0, self.next_t - now))
             return True, self.image.copy()
         return self.cap.read()
 
@@ -128,8 +133,10 @@ def is_blank(frame):
 
 
 NO_PICTURE_HELP = """\
-  This camera opens but sends only black frames. For a phone webcam (DroidCam) that means
-  the PC client is not connected to the phone:
+  This camera opens but sends only black frames.
+  A laptop webcam: open its privacy shutter, check the camera on/off key (often F10 or a key
+  with a camera icon), and make sure the room is not completely dark.
+  A phone webcam app (DroidCam): its PC client is not connected to the phone:
     1. Unlock the phone. If it asks "Allow USB debugging?", tick "Always allow" and tap Allow.
        (If no prompt appears: unplug and replug the cable, or in Developer options tap
         "Revoke USB debugging authorizations" and replug.)
@@ -260,6 +267,48 @@ def hardware():
     return "cpu", False, "CPU"
 
 
+def fp16_args():
+    """FP16 on the GPU: newer Ultralytics names it `quantize`, older releases `half`."""
+    from ultralytics.cfg import DEFAULT_CFG_DICT
+    return {"quantize": 16} if "quantize" in DEFAULT_CFG_DICT else {"half": True}
+
+
+# ------------------------------------------------------------------ TensorRT
+def tensorrt_available():
+    try:
+        import importlib
+        importlib.import_module("tensorrt")
+        return True
+    except Exception:
+        return False
+
+
+def engine_shape(fw, fh, imgsz, stride=32):
+    """Input (h, w) of a TensorRT engine for this camera: the long side is imgsz and the short side
+    is rounded up to the stride - the same letterbox PyTorch uses, so nothing is lost."""
+    if fw >= fh:
+        return int(math.ceil(imgsz * fh / fw / stride) * stride), imgsz
+    return imgsz, int(math.ceil(imgsz * fw / fh / stride) * stride)
+
+
+def engine_path(weights, shape):
+    return HERE / f"{Path(weights).stem}_{shape[0]}x{shape[1]}.engine"
+
+
+def build_engine(weights, shape, path):
+    """One-time TensorRT FP16 build for this GPU (several minutes). It keeps the same detection head
+    as the PyTorch model (one-to-many + NMS: on COCO it scored higher than YOLO26's NMS-free head),
+    so detections match PyTorch to within 0.01 confidence."""
+    from ultralytics import YOLO
+    print(f"[HUD] building a TensorRT engine for this GPU at {shape[1]}x{shape[0]} "
+          f"(one time, about 10 minutes)...")
+    out = Path(YOLO(weights).export(format="engine", imgsz=list(shape), device=0,
+                                    workspace=4, verbose=False, **fp16_args()))
+    out.replace(path)
+    out.with_suffix(".onnx").unlink(missing_ok=True)       # intermediate file
+    print(f"[HUD] engine saved: {path.name}")
+
+
 def make_dpi_aware():
     """Without this Windows display scaling blurs the window: the HUD must map 1:1 to pixels."""
     if os.name != "nt":
@@ -294,11 +343,78 @@ def set_fullscreen(on, disp_w, disp_h):
         cv2.resizeWindow(WINDOW, int(disp_w * 0.75), int(disp_h * 0.75))
 
 
-def wait_for_phone(source, loader, disp_w, disp_h, fullscreen):
-    """Pairing screen until the phone streams and the model is loaded. Returns (frame, fullscreen)."""
+class Display:
+    """
+    Owns the HUD window on its own thread. Putting a Full-HD frame on screen costs 10-15 ms;
+    here it overlaps with drawing the next frame instead of adding to it. Always shows the
+    newest frame. Keys come back through key(); every window call stays on this one thread.
+    """
+
+    def __init__(self, disp_w, disp_h, fullscreen):
+        self.size, self.fullscreen = (disp_w, disp_h), fullscreen
+        self.frames, self.keys = queue.Queue(maxsize=1), queue.Queue()
+        self.toggle = threading.Event()
+        self.closed = threading.Event()
+        self.stop = threading.Event()
+        ready = threading.Event()
+        self.thread = threading.Thread(target=self._run, args=(ready,), daemon=True)
+        self.thread.start()
+        ready.wait(5.0)
+
+    def _run(self, ready):
+        cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+        set_fullscreen(self.fullscreen, *self.size)
+        ready.set()
+        shown = False
+        while not self.stop.is_set():
+            try:
+                img = self.frames.get(timeout=0.01)
+            except queue.Empty:
+                img = None
+            if self.toggle.is_set():
+                self.toggle.clear()
+                self.fullscreen = not self.fullscreen
+                set_fullscreen(self.fullscreen, *self.size)
+            if img is not None:
+                cv2.imshow(WINDOW, img)
+                shown = True
+            k = cv2.waitKey(1) & 0xFF
+            if k != 255:
+                self.keys.put(k)
+            if shown and cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+                self.closed.set()                       # the window was closed with the mouse
+                break
+        cv2.destroyAllWindows()
+
+    def show(self, img):
+        try:
+            self.frames.get_nowait()                    # drop a frame not yet on screen
+        except queue.Empty:
+            pass
+        try:
+            self.frames.put_nowait(img)
+        except queue.Full:
+            pass
+
+    def key(self):
+        if self.closed.is_set():
+            return 27
+        try:
+            return self.keys.get_nowait()
+        except queue.Empty:
+            return -1
+
+    def toggle_fullscreen(self):
+        self.toggle.set()
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(timeout=2.0)
+
+
+def wait_for_phone(source, loader, display, disp_w, disp_h):
+    """Pairing screen until the phone streams and the model is loaded. Returns the first frame."""
     screen = PairingScreen(disp_w, disp_h, source.url)
-    cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
-    set_fullscreen(fullscreen, disp_w, disp_h)
     announced = False
     while True:
         if loader.done() and loader.exception() is not None:
@@ -310,14 +426,14 @@ def wait_for_phone(source, loader, disp_w, disp_h, fullscreen):
         if phone_ok and ai_ok:
             ok, f = source.read(0.5)
             if ok:
-                return f, fullscreen
-        cv2.imshow(WINDOW, screen.frame(phone_ok, ai_ok, time.time()))
-        key = cv2.waitKey(60) & 0xFF
-        if key in (ord("q"), 27) or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
-            return None, fullscreen
+                return f
+        display.show(screen.frame(phone_ok, ai_ok, time.time()))
+        time.sleep(0.06)
+        key = display.key()
+        if key in (ord("q"), 27):
+            return None
         if key == ord("f"):
-            fullscreen = not fullscreen
-            set_fullscreen(fullscreen, disp_w, disp_h)
+            display.toggle_fullscreen()
 
 
 # ------------------------------------------------------------------ main
@@ -327,6 +443,9 @@ def main():
                     help="webcam index, 'phone' (phone camera via its browser), video file, image or URL")
     ap.add_argument("--model", default="auto",
                     help="YOLO weights; 'auto' = yolo26l on a GPU, yolo26s on CPU")
+    ap.add_argument("--engine", choices=("auto", "build", "off"), default="auto",
+                    help="TensorRT on an NVIDIA GPU (~3x faster AI): auto = use a built engine if there "
+                         "is one, build = build it once (about 10 min) and use it, off = PyTorch")
     ap.add_argument("--imgsz", type=int, default=0,
                     help="inference size; 0 = auto (960 on GPU, 640 on CPU)")
     ap.add_argument("--conf", type=float, default=0.45,
@@ -350,10 +469,12 @@ def main():
                     help="stop automatically after this many seconds (0 = run until Q)")
     ap.add_argument("--list-cameras", action="store_true", help="list camera indexes and exit")
     ap.add_argument("--phone-res", default="1280x720",
-                    help="frame size the phone sends (1280x720 is smooth; 1920x1080 needs strong Wi-Fi)")
+                    help="frame size the phone sends (the AI works at 960 px, so 1280x720 is plenty)")
+    ap.add_argument("--phone-mbps", type=float, default=5.0,
+                    help="phone camera video bitrate in Mbit/s (H.264)")
     ap.add_argument("--phone-port", type=int, default=8443)
-    ap.add_argument("--phone-view-width", type=int, default=1280,
-                    help="width of the HUD picture sent back to the phone in HUD view")
+    ap.add_argument("--phone-view-width", type=int, default=0,
+                    help="width of the HUD video sent to the phone in HUD view (0 = full resolution)")
     args = ap.parse_args()
 
     if args.list_cameras:
@@ -364,7 +485,7 @@ def main():
 
     # Ultralytics switches OpenCV to a single thread on import (a training-time safeguard).
     # The Full-HD compositing needs a few cores: ~2x frame rate.
-    cv2.setNumThreads(4)
+    cv2.setNumThreads(8)
 
     device, gpu, device_label = hardware()
     weights = args.model if args.model != "auto" else ("yolo26l.pt" if gpu else "yolo26s.pt")
@@ -383,7 +504,8 @@ def main():
     if phone:
         from phonecam import PhoneCamera
         pw, ph = parse_size(args.phone_res)
-        source = PhoneCamera(pw, ph, port=args.phone_port, view_width=args.phone_view_width)
+        source = PhoneCamera(pw, ph, port=args.phone_port, view_width=args.phone_view_width,
+                             mbps=args.phone_mbps)
         print(f"[HUD] phone camera: on the phone open  {source.url}")
         print("      (or scan the QR code in the HUD window; phone and laptop on the same Wi-Fi)")
         fw, fh = pw, ph
@@ -414,35 +536,58 @@ def main():
                 print(NO_PICTURE_HELP)
         fh, fw = frame.shape[:2]
     focal = args.focal or focal_from_hfov(fw, args.hfov)
-    print(f"[HUD] source {fw}x{fh} | display {disp_w}x{disp_h} | model {weights} @ {imgsz} | "
+
+    # ---- TensorRT: the same model compiled for this GPU, ~3x faster than PyTorch
+    shape = engine_shape(fw, fh, imgsz)
+    eng = engine_path(weights, shape)
+    use_engine = False
+    if gpu and args.engine != "off" and weights.endswith(".pt"):
+        if eng.exists():
+            use_engine = True
+        elif tensorrt_available():
+            if args.engine == "build":
+                use_engine = True                       # built in load_models, before first use
+            else:
+                print("[HUD] tip: run once with  --engine build  for ~3x faster AI (TensorRT, ~10 min build)")
+        elif args.engine == "build":
+            print("[HUD] TensorRT is not installed (pip install tensorrt-cu13): using PyTorch")
+    model_label = f"{eng.name} (TensorRT FP16 {shape[1]}x{shape[0]})" if use_engine else f"{weights} @ {imgsz}"
+    print(f"[HUD] source {fw}x{fh} | display {disp_w}x{disp_h} | model {model_label} | "
           f"{device_label} | focal {focal:.0f} px")
 
     # ---- models
     def load_models():
-        model = YOLO(weights)
-        from ultralytics.cfg import DEFAULT_CFG_DICT
-        # FP16 on the GPU: newer Ultralytics names it `quantize`, older releases `half`
-        precision = ({"quantize": 16} if "quantize" in DEFAULT_CFG_DICT else {"half": True}) if gpu else {}
-        track_kw = dict(persist=True, imgsz=imgsz, conf=0.15, device=device, **precision,
-                        tracker=str(HERE / "hud_tracker.yaml"), verbose=False)
+        if use_engine:
+            if not eng.exists():
+                build_engine(weights, shape, eng)
+            model = YOLO(str(eng), task="detect")
+            run_kw = dict(imgsz=shape, device=device)  # precision is baked into the engine
+        else:
+            model = YOLO(weights)
+            run_kw = dict(imgsz=imgsz, device=device, **(fp16_args() if gpu else {}))
+        track_kw = dict(persist=True, conf=0.15, tracker=str(HERE / "hud_tracker.yaml"), verbose=False,
+                        **run_kw)
         model.track(np.zeros((fh, fw, 3), np.uint8), **track_kw)   # warm-up (CUDA kernels, tracker)
         depth_model = MetricDepth() if args.depth else None
         return model, track_kw, depth_model
 
+    display = None
     if phone:
         # load the AI while the pairing screen waits for the phone
+        display = Display(disp_w, disp_h, fullscreen)
         loader_pool = ThreadPoolExecutor(max_workers=1)
         loader = loader_pool.submit(load_models)
         try:
-            frame, fullscreen = wait_for_phone(source, loader, disp_w, disp_h, fullscreen)
+            frame = wait_for_phone(source, loader, display, disp_w, disp_h)
         except BaseException:
             source.release()
+            display.close()
             raise
         finally:
             loader_pool.shutdown(wait=True)
         if frame is None:
             source.release()
-            cv2.destroyAllWindows()
+            display.close()
             return
         model, track_kw, depth_model = loader.result()
     else:
@@ -450,13 +595,12 @@ def main():
     detector = Detector(model, track_kw, depth_model, args.depth_every)
 
     tracks = TrackManager(model.names, focal, conf_show=args.conf)
-    info = dict(model=Path(weights).stem.upper(), device=device_label,
+    info = dict(model=Path(weights).stem.upper() + (" TRT" if use_engine else ""), device=device_label,
                 ranging="DEPTH AI + OPTICAL" if depth_model else "OPTICAL ESTIMATE")
     hud = HUDRenderer(disp_w, disp_h, fw, fh, info)
 
-    if not phone:                                       # the phone path opened it for pairing
-        cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
-        set_fullscreen(fullscreen, disp_w, disp_h)
+    if display is None:                                 # the phone path opened it for pairing
+        display = Display(disp_w, disp_h, fullscreen)
 
     recorder = Recorder(args.save, (disp_w, disp_h), 30.0 if live else (src_fps or 30.0),
                         realtime=live) if args.save else None
@@ -501,25 +645,27 @@ def main():
             if recorder:
                 recorder.write(out, now)
             if phone:
-                source.hud_fps = stats["fps"]
+                source.hud_fps, source.det_ms = stats["fps"], stats["infer_ms"]
                 if source.viewer_active():
                     source.publish_hud(out)             # HUD view on the phone screen
-                if not source.connected():
+                link_ok = source.connected()
+                stats["link"] = (f"PHONE  ·  {source.codec}  ·  {source.rx_fps:.0f} FPS" if link_ok
+                                 else "PHONE  ·  NO SIGNAL", link_ok)
+                if not link_ok:
                     hud.toast("PHONE LINK LOST  ·  CHECK THE PHONE", 1.0)
 
-            cv2.imshow(WINDOW, out)
-            key = cv2.waitKey(1) & 0xFF
+            display.show(out)                           # shown by the display thread
+            key = display.key()
             frame_i += 1
             if next_job is None:
                 break
             pending = next_job
             if args.duration and time.time() - t_start >= args.duration:
                 break
-            if key in (ord("q"), 27) or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+            if key in (ord("q"), 27):
                 break
             if key == ord("f"):
-                fullscreen = not fullscreen
-                set_fullscreen(fullscreen, disp_w, disp_h)
+                display.toggle_fullscreen()
             elif key == ord("o"):
                 filter_priority = not filter_priority
                 hud.toast("PRIORITY ONLY" if filter_priority else "ALL OBJECTS")
@@ -540,14 +686,14 @@ def main():
             print(f"[HUD] {frame_i} frames in {elapsed:.1f} s = {frame_i / elapsed:.1f} FPS average, "
                   f"detection {stats['infer_ms']:.0f} ms")
         if phone:
-            print(f"[HUD] phone: {source.frames_in} camera frames received, "
-                  f"{source.hud_sent} HUD frames sent to the phone")
+            print(f"[HUD] phone: {source.frames_in} camera frames received ({source.codec}), "
+                  f"{source.hud_sent} HUD frames sent to the phone ({source.hud_codec})")
         pool.shutdown(wait=True, cancel_futures=True)
         source.release()
         if recorder:
             recorder.close()
             print(f"[HUD] recording saved to {args.save}")
-        cv2.destroyAllWindows()
+        display.close()
 
 
 if __name__ == "__main__":

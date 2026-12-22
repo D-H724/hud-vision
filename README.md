@@ -19,6 +19,17 @@ pip install torch torchvision --index-url https://download.pytorch.org/whl/cu132
 ```
 Check it with `python -c "import torch; print(torch.cuda.is_available())"`, which should print `True`.
 
+**TensorRT (recommended with an NVIDIA GPU): about 3x faster AI, same detections.**
+```bash
+pip install tensorrt-cu13            # match your CUDA build (cu12 for CUDA 12)
+python hud.py --engine build         # one time, about 10 minutes: compiles the model for this GPU
+```
+After that the HUD uses the engine automatically (the HUD shows `YOLO26L TRT`). The engine is made for
+one camera shape (e.g. `yolo26l_544x960.engine` for 16:9 cameras); a camera with another shape uses
+PyTorch until you build again with `--engine build`. `--engine off` forces PyTorch. On an RTX 4050
+laptop: model 26 ms → 6 ms, detection with tracking 25 ms → 14 ms, so the HUD keeps up with a 30 FPS
+camera (PyTorch: about 21 FPS).
+
 **Laptops: run on mains power.** On battery, Windows and the GPU driver throttle heavily, and the
 frame rate can drop by half or more.
 
@@ -52,6 +63,12 @@ The phone's own camera streams to the laptop through the phone's normal browser 
 Internet). The laptop GPU runs the large, accurate model; the phone only supplies the video and, if
 you want, shows the finished HUD full-screen.
 
+The phone compresses the camera with its hardware video encoder (H.264, about 5 Mbit/s) and sends it
+over one connection; the HUD view comes back as H.264 from the laptop GPU (NVENC). That is roughly a
+tenth of the data of sending separate pictures, so ordinary Wi-Fi or a phone hotspot keeps up with
+30 FPS. When the network falls behind, frames are skipped before they are compressed, so the picture
+never lags behind reality.
+
 1. Put the phone and the laptop on the **same Wi-Fi**, or connect the laptop to the **phone's hotspot**.
 2. Run `python hud.py --source phone`. The HUD window shows a QR code and a link.
 3. Scan the QR code with the phone camera (or type the link into Chrome).
@@ -64,9 +81,12 @@ you want, shows the finished HUD full-screen.
 Keep the page open and the screen on (the page keeps it awake). If the link drops, the HUD shows
 `PHONE LINK LOST` and carries on as soon as frames arrive again.
 
-Options: `--phone-res 1280x720` (frame size the phone sends: 1280x720 is smooth on normal Wi-Fi,
-1920x1080 needs strong Wi-Fi), `--phone-view-width 1280` (sharpness of the HUD sent back in HUD view),
-`--phone-port 8443`.
+The phone page shows the link at the top: codec (`H.264 HW` is best), camera FPS, upload Mbit/s,
+HUD FPS and AI time. The laptop HUD shows `PHONE · H.264 HW · 30 FPS` under its telemetry.
+
+Options: `--phone-mbps 5` (camera bitrate; lower it on weak Wi-Fi), `--phone-res 1280x720` (the AI
+works at 960 px, so more resolution mostly costs bandwidth), `--phone-view-width 0` (HUD view
+resolution, 0 = full), `--phone-port 8443`.
 
 Calibrate ranging for the phone lens once: `python hud.py --source phone --calibrate`, stand exactly
 2 m away, then always pass the printed number as `--focal <number>` (with the same `--phone-res`).
@@ -78,6 +98,9 @@ Calibrate ranging for the phone lens once: `python hud.py --source phone --calib
 - *"Camera blocked":* tap the icon left of the address → Permissions → Camera → Allow, then *Try again*.
 - *Laptop not reachable* on the phone: the HUD is not running, or it was restarted. Each run uses a new
   link, so scan the new QR code.
+- *Low camera FPS on the phone page:* if it says `JPEG` instead of `H.264`, update Chrome on the phone.
+  If upload Mbit/s is far below the bitrate, the Wi-Fi is weak: move closer, use 5 GHz, or lower
+  `--phone-mbps`. Adding `&codec=vp8` or `&codec=jpeg` to the link forces another codec for testing.
 
 The link has a random key, so other devices on the network cannot send frames or watch the HUD.
 
@@ -129,7 +152,7 @@ not shown or shown as the closest class it resembles.
 ## Files
 - `hud.py`: entry point: camera capture, detection worker thread, main loop, controls, recording
 - `vision.py`: perception: track confirmation, label voting, de-duplication, ranging, threat, alerts
-- `render.py`: the Full-HD HUD renderer
+- `render.py`: the Full-HD HUD renderer (and the phone pairing screen)
 - `phonecam.py` + `phone.html`: phone camera link (HTTPS server on the laptop + the page the phone opens)
 - `hud_tracker.yaml`: tracker settings
 - `tests/test_vision.py`: behaviour tests (`python -m pytest tests` or `python tests/test_vision.py`)
