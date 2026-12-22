@@ -43,6 +43,7 @@ python hud.py --source clip.mp4    # a video file (or an image) instead of the w
 python hud.py --save demo.mp4      # record the HUD (real-time speed, encoded in the background)
 python hud.py --display 1920x1080  # force a render resolution (default: native screen resolution)
 python hud.py --calibrate          # stand exactly 2 m away; pass the printed number as --focal
+python hud.py --source phone --collect   # also save training frames (see "Training on your own data")
 ```
 
 | Key | Action |
@@ -52,6 +53,7 @@ python hud.py --calibrate          # stand exactly 2 m away; pass the printed nu
 | `O` | filter: all objects / priority only (people, vehicles, animals) |
 | `S` | save a snapshot (PNG) |
 | `D` | depth view on/off (with `--depth`) |
+| `C` | mark this frame for training: "the HUD got this wrong" (with `--collect`) |
 | `H` | show the key help again |
 
 Useful options: `--conf 0.45` (confidence a track needs before it is shown), `--proximity 1.0`
@@ -149,10 +151,97 @@ typical size; those show `—`. `--depth` measures depth directly for every obje
 The detector knows the 80 COCO classes. Anything outside them (for example a hand on its own) is either
 not shown or shown as the closest class it resembles.
 
+## Training on your own data
+The detector was trained on COCO, a general photo collection. It has never seen *your* camera, rooms,
+streets and objects, which is where most wrong labels come from. Fine-tuning it on a few hundred of your
+own frames, especially the ones it gets wrong, is the most effective way to improve accuracy.
+Everything runs on this laptop; no other app or online service is needed.
+
+**1. Collect** while you use the HUD normally:
+```bash
+python hud.py --source phone --collect
+```
+It saves raw camera frames (no HUD drawn on them) into `data/collect/`, choosing the ones the AI finds
+hard: a label that flips, the detector disagreeing with a confirmed object, two labels on one object, an
+object seen many times but never confident, a low-confidence detection, plus a routine frame every 10 s.
+Blurred frames and repeats of the same scene are skipped; the HUD frame rate is unaffected.
+**When the HUD shows something wrong, press `C`** (or **MARK** on the phone): that frame is saved and
+reviewed first. The HUD shows `COLLECT · n FRAMES` at the top right.
+Aim for 500-1,500 frames from different places, times of day and distances.
+Own photos or videos can be added too: `python dataset.py import D:/my_photos`.
+
+**2. Pre-label** with a stronger "teacher" AI (YOLO26-X at the image's own resolution and 1.25x,
+mirrored, results fused; downloaded on first use; about 1 phone frame per second, so ~15 min per 1,000):
+```bash
+python dataset.py prelabel
+```
+Measured against COCO's official labels, the teacher's boxes needed 12% fewer corrections than the live
+model's, with 38% fewer false boxes.
+
+**3. Review**, the only manual step:
+```bash
+python review.py
+```
+Frames open hardest-first with the AI's boxes drawn; uncertain ones are marked `CHECK`. Fix what is
+wrong and press **Space** to accept. Box **every** object of a known class in the frame, not just the
+wrong one: an unboxed object teaches the AI that it is background.
+
+| In review | Action |
+|---|---|
+| drag on empty space / on a corner or edge / inside a box | new box / resize / move |
+| click / right-click | select / delete a box |
+| `C` or `Tab` | change class: type to search; a new name creates a new class |
+| `1`-`9` | the most-used classes |
+| `X` / `Delete`, `Ctrl+Z` | delete box, undo |
+| `Space` / `Enter` | accept the frame and go to the next |
+| `B` | skip a useless frame (blurred, covered); it is left out of training |
+| `R` | restore the AI's boxes |
+| `←` `→`, wheel, `Shift`+drag, `Z` | previous / next frame, zoom, pan, reset zoom |
+| `Q` | save and quit (labels are also saved as you go) |
+
+`python dataset.py stats` shows progress and which classes need more examples.
+
+**4. Build the dataset**: reviewed frames only, split into whole scenes, so near-identical neighbouring
+frames never end up on both sides of the train / test line:
+```bash
+python dataset.py build                                   # 70 / 15 / 15 % of scenes
+python dataset.py build --test-sessions session_20261230_101500   # best: a day / place kept for testing
+```
+
+**5. Train** (fine-tunes the current model; settings chosen for the 6 GB RTX 4050; plug the laptop in):
+```bash
+python train.py
+```
+Afterwards it saves the best epoch as `models/hud-<date>-<time>.pt`, compares it with the current model
+on the held-out test frames, prints a verdict and the command that puts it into the HUD:
+```bash
+python hud.py --source phone --model models/hud-20261224-0130.pt --engine build
+```
+`--engine build` makes its TensorRT engine once (~10 min). Each engine remembers the weights it was
+built from: after a retrain under the same file name the HUD never uses the old engine (it says so, runs
+PyTorch, and `--engine build` makes the new one).
+
+**Comparing models** at any time: `python evaluate.py --models yolo26l.pt models/hud-....pt`. Besides
+mAP it reports what you would see in the HUD: wrong labels, false alarms and missed objects per 100
+frames, the most common confusions ("chair -> couch"), the best `--conf` for each model, and a 95%
+confidence interval. It only says "switch" when the improvement is larger than luck on your test set.
+
+Notes:
+- **New object types** (for example "door" or "stairs") can be created in the review tool. Give each at
+  least 100 boxes. Adding a class retrains the model's class layer, so mix in COCO images to keep the old
+  classes: `python dataset.py build --replay D:/coco/coco.yaml`. Add the new class's typical size to
+  `REAL_SIZE_M` in `vision.py` for ranging.
+- `data/` and `runs/` stay on this laptop; git ignores them.
+
 ## Files
 - `hud.py`: entry point: camera capture, detection worker thread, main loop, controls, recording
 - `vision.py`: perception: track confirmation, label voting, de-duplication, ranging, threat, alerts
 - `render.py`: the Full-HD HUD renderer (and the phone pairing screen)
 - `phonecam.py` + `phone.html`: phone camera link (HTTPS server on the laptop + the page the phone opens)
 - `hud_tracker.yaml`: tracker settings
-- `tests/test_vision.py`: behaviour tests (`python -m pytest tests` or `python tests/test_vision.py`)
+- `collect.py`: collect mode (chooses and saves the frames worth training on, with pre-labels)
+- `dataset.py`: training data: `stats`, `import`, `prelabel` (teacher model), `build` (train / val / test split)
+- `review.py`: the built-in labelling tool
+- `train.py`: fine-tuning, then the automatic comparison with the current model
+- `evaluate.py`: model comparison on your own frames (mAP, HUD mistakes, confusions, confidence interval)
+- `tests/`: behaviour tests (`python -m pytest tests`, or run each file directly)

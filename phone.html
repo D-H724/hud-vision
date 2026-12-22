@@ -47,6 +47,9 @@
     padding: 14px 22px; border-radius: 3px; min-width: 156px; }
   button:active { background: rgba(70,212,255,.22); }
   button.hot { border-color: var(--cyan); box-shadow: inset 0 0 18px rgba(70,212,255,.28); }
+  #markBtn { display: none; border-color: rgba(120,255,170,.6); }
+  body.collect #markBtn { display: inline-block; }
+  #markBtn.flash { background: rgba(120,255,170,.35); }
   body.hudview .bar, body.hudview .controls { opacity: 0; pointer-events: none; transition: opacity .35s; }
   body.hudview.ui .bar, body.hudview.ui .controls { opacity: 1; pointer-events: auto; }
 
@@ -79,6 +82,7 @@
 
 <div class="controls">
   <button id="viewBtn" class="hot">HUD view</button>
+  <button id="markBtn" title="Save this frame for training: tap when the HUD gets something wrong">Mark</button>
 </div>
 
 <div class="card" id="card">
@@ -181,7 +185,7 @@ function connect() {
   ws.onmessage = (ev) => {
     if (typeof ev.data === "string") {
       const m = JSON.parse(ev.data);
-      if (m.t === "stats") { stats = m; lastStats = performance.now(); }
+      if (m.t === "stats") { stats = m; lastStats = performance.now(); showCollect(m.collect); }
       else if (m.t === "key") needKey = true;
       else if (m.t === "hudcfg") configureHudDecoder(m);
       return;
@@ -379,6 +383,25 @@ function flashUI() {
 }
 
 $("viewBtn").addEventListener("click", (e) => { e.stopPropagation(); setHudView(!hudView); });
+
+// ------------------------------------------------------------------ collect mode: mark a frame for training
+let markFlash = 0;
+function showCollect(n) {
+  const on = typeof n === "number" && n >= 0;
+  document.body.classList.toggle("collect", on);
+  if (on) $("markBtn").textContent = "Mark · " + n;
+}
+$("markBtn").addEventListener("click", (e) => {
+  e.stopPropagation();
+  if (!wsOpen) return;
+  ws.send(JSON.stringify({ t: "mark" }));
+  if (navigator.vibrate) navigator.vibrate(40);
+  const b = $("markBtn");
+  b.classList.add("flash");
+  clearTimeout(markFlash);
+  markFlash = setTimeout(() => b.classList.remove("flash"), 250);
+  if (hudView) flashUI();
+});
 document.addEventListener("click", () => { if (hudView) flashUI(); });
 document.addEventListener("fullscreenchange", () => {
   if (!document.fullscreenElement && hudView) setHudView(false);   // back gesture leaves HUD view

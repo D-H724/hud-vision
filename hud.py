@@ -15,11 +15,14 @@ Run:
     python hud.py --source http://192.168.1.20:8080/video   # phone IP-camera app over Wi-Fi
     python hud.py --list-cameras       # find the index of a phone connected as a webcam
     python hud.py --calibrate          # print the focal length when you stand exactly 2 m away
+    python hud.py --source phone --collect   # also save frames for training (see TRAINING in README)
 
 Keys: Q/Esc quit, F fullscreen, O filter (all / priority only), S snapshot,
-      D depth view, H show key help
+      D depth view, C mark this frame for training (with --collect), H show key help
 """
 import argparse
+import hashlib
+import json
 import math
 import os
 import queue
@@ -295,6 +298,26 @@ def engine_path(weights, shape):
     return HERE / f"{Path(weights).stem}_{shape[0]}x{shape[1]}.engine"
 
 
+def file_sha1(path):
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def engine_is_stale(eng, weights):
+    """True if the engine was built from different weights with the same file name (for example
+    the best.pt of an older training run). Engines from before this check have no record: trusted."""
+    rec = eng.with_name(eng.name + ".json")
+    if not rec.exists() or not Path(weights).exists():
+        return False
+    try:
+        return json.loads(rec.read_text(encoding="utf-8")).get("sha1") != file_sha1(weights)
+    except (ValueError, OSError):
+        return True
+
+
 def build_engine(weights, shape, path):
     """One-time TensorRT FP16 build for this GPU (several minutes). It keeps the same detection head
     as the PyTorch model (one-to-many + NMS: on COCO it scored higher than YOLO26's NMS-free head),
@@ -306,6 +329,8 @@ def build_engine(weights, shape, path):
                                     workspace=4, verbose=False, **fp16_args()))
     out.replace(path)
     out.with_suffix(".onnx").unlink(missing_ok=True)       # intermediate file
+    path.with_name(path.name + ".json").write_text(json.dumps(   # which weights this engine was built from
+        {"weights": str(Path(weights).resolve()), "sha1": file_sha1(weights)}), encoding="utf-8")
     print(f"[HUD] engine saved: {path.name}")
 
 
@@ -475,6 +500,12 @@ def main():
     ap.add_argument("--phone-port", type=int, default=8443)
     ap.add_argument("--phone-view-width", type=int, default=0,
                     help="width of the HUD video sent to the phone in HUD view (0 = full resolution)")
+    ap.add_argument("--collect", nargs="?", const=str(HERE / "data" / "collect"), default="",
+                    help="save raw frames the AI finds hard, with its labels, for training "
+                         "(default folder data/collect). C or the phone's MARK button saves a frame you choose")
+    ap.add_argument("--collect-gap", type=float, default=1.0,
+                    help="at least this many seconds between automatically saved frames")
+    ap.add_argument("--collect-max", type=int, default=3000, help="stop collecting after this many frames")
     args = ap.parse_args()
 
     if args.list_cameras:
@@ -542,7 +573,14 @@ def main():
     eng = engine_path(weights, shape)
     use_engine = False
     if gpu and args.engine != "off" and weights.endswith(".pt"):
-        if eng.exists():
+        if eng.exists() and engine_is_stale(eng, weights):
+            if args.engine == "build" and tensorrt_available():
+                print(f"[HUD] {eng.name} was built from other weights: rebuilding it for {weights}")
+                eng.unlink()
+            else:
+                print(f"[HUD] {eng.name} was built from other weights than {weights}: using PyTorch. "
+                      f"Run with --engine build to rebuild it.")
+        if eng.exists() and not engine_is_stale(eng, weights):
             use_engine = True
         elif tensorrt_available():
             if args.engine == "build":
@@ -596,11 +634,22 @@ def main():
 
     tracks = TrackManager(model.names, focal, conf_show=args.conf)
     info = dict(model=Path(weights).stem.upper() + (" TRT" if use_engine else ""), device=device_label,
-                ranging="DEPTH AI + OPTICAL" if depth_model else "OPTICAL ESTIMATE")
+                ranging="DEPTH AI + OPTICAL" if depth_model else "OPTICAL ESTIMATE",
+                collect=bool(args.collect))
     hud = HUDRenderer(disp_w, disp_h, fw, fh, info)
 
     if display is None:                                 # the phone path opened it for pairing
         display = Display(disp_w, disp_h, fullscreen)
+
+    collector = None
+    if args.collect:
+        from collect import Collector
+        collector = Collector(args.collect, model.names, model_label=model_label,
+                              source_label="phone" if phone else args.source,
+                              min_gap=args.collect_gap, max_frames=args.collect_max)
+        print(f"[HUD] collecting training frames into {collector.session.path}  (C = mark this frame)")
+        if phone:
+            source.collect = 0                          # shows the MARK button on the phone
 
     recorder = Recorder(args.save, (disp_w, disp_h), 30.0 if live else (src_fps or 30.0),
                         realtime=live) if args.save else None
@@ -629,6 +678,14 @@ def main():
                               f"{(y2 - y1) * 2.0 / REAL_SIZE_M['person'][0]:.0f} px")
 
             visible = tracks.update(now, dets, fw, fh, depth_map)
+            if collector:
+                marks = source.take_marks() if phone else 0
+                saved = collector.step(frame, now, dets, tracks, manual=marks > 0)
+                if marks and saved:
+                    hud.toast(f"MARKED FOR TRAINING  ·  {collector.saved}")
+                stats["collect"] = collector.status()
+                if phone:
+                    source.collect = collector.saved
             primary = tracks.primary(visible)
             alerts = alerts_for(visible, args.proximity)
 
@@ -675,6 +732,11 @@ def main():
                     hud.toast("DEPTH OFF  ·  RUN WITH --depth")
             elif key == ord("h"):
                 hud.show_hints()
+            elif key == ord("c"):
+                if collector is None:
+                    hud.toast("RUN WITH --collect TO MARK FRAMES")
+                elif collector.step(frame, now, dets, tracks, manual=True):
+                    hud.toast(f"MARKED FOR TRAINING  ·  {collector.saved}")
             elif key == ord("s"):
                 name = f"hud_{time.strftime('%Y%m%d_%H%M%S')}.png"
                 cv2.imwrite(name, out)
@@ -693,6 +755,12 @@ def main():
         if recorder:
             recorder.close()
             print(f"[HUD] recording saved to {args.save}")
+        if collector:
+            collector.close()
+            if collector.saved:
+                print(f"[HUD] collected {collector.saved} frames into {collector.session.path}"
+                      + (f" ({collector.dropped} dropped: disk too slow)" if collector.dropped else ""))
+                print("      next:  python dataset.py prelabel   then   python review.py")
         display.close()
 
 

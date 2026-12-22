@@ -330,6 +330,8 @@ class PhoneCamera:
         self.frame, self.seq, self.read_seq, self.last_t = None, 0, 0, 0.0
         self.frames_in, self.rx_fps, self._rx_t = 0, 0.0, 0.0
         self.hud_fps, self.det_ms = 0.0, 0.0
+        self.collect = -1                        # frames saved for training; -1 = collect mode off
+        self.marks = 0                           # MARK presses on the phone not yet handled
         self.link, self.codec = None, "-"
         self.link_lock = threading.Lock()
 
@@ -370,7 +372,8 @@ class PhoneCamera:
                 if now - last_stats > 0.5:
                     last_stats = now
                     link.send_text({"t": "stats", "hud_fps": round(self.hud_fps, 1),
-                                    "det_ms": round(self.det_ms), "rx_fps": round(self.rx_fps, 1)})
+                                    "det_ms": round(self.det_ms), "rx_fps": round(self.rx_fps, 1),
+                                    "collect": self.collect})
                 sock.settimeout(0.004)           # poll: this thread also has to send
                 try:
                     data = sock.recv(262144)
@@ -413,6 +416,9 @@ class PhoneCamera:
             link.view = bool(msg.get("on"))
         elif t == "hudkey":
             link.want_hud_key = True
+        elif t == "mark" and self.collect >= 0:
+            with self.cond:
+                self.marks += 1
 
     def _on_camera(self, link, payload):
         kind, key, data = payload[0], payload[1] == 1, payload[2:]
@@ -450,6 +456,12 @@ class PhoneCamera:
                 return False, None
             self.read_seq = self.seq
             return True, self.frame
+
+    def take_marks(self):
+        """MARK presses on the phone since the last call (collect mode)."""
+        with self.cond:
+            n, self.marks = self.marks, 0
+        return n
 
     def connected(self, within=1.5):
         return time.time() - self.last_t < within

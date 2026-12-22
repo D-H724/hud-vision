@@ -9,3 +9,8 @@ hud_*.png
 # phone link: self-signed HTTPS certificate and private key (made on first use)
 .phonecam/
 *.engine
+*.engine.json
+# training: collected frames, datasets and training runs (big, personal)
+data/
+runs/
+datasets/

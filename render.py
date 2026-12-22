@@ -390,7 +390,8 @@ class HUDRenderer:
         if alerts:
             L["alert"] = (W // 2 - S(330), S(104), W // 2 + S(330), S(188))
         if now < self.hint_until:
-            L["hints"] = (W - S(900), self.H - S(84), W - S(60), self.H - S(40))
+            hw = S(1160 if self.info.get("collect") else 900)       # the C key makes the line longer
+            L["hints"] = (W - hw, self.H - S(84), W - S(60), self.H - S(40))
         return L
 
     def _place_card(self, box, cw, ch, placed):
@@ -638,6 +639,12 @@ class HUDRenderer:
             self.text.add(xr, row, text, 13, MUTED if ok else AMBER, "SemiBold", "ra", track=2, stroke=2,
                           alpha=boot)
             row += S(22)
+        collect = stats.get("collect")
+        if collect:                                     # training-data collection: frames saved so far
+            text, ok = collect
+            self.text.add(xr, row, text, 13, GREEN if ok else AMBER, "SemiBold", "ra", track=2, stroke=2,
+                          alpha=boot)
+            row += S(22)
         if recording:                                   # own row, below the telemetry block
             on = int(now * 2) % 2 == 0
             self.text.add(xr, row, "REC", 14, RED, "SemiBold", "ra", track=2, stroke=2)
@@ -785,6 +792,8 @@ class HUDRenderer:
         if now < self.hint_until:
             a = min(1.0, (self.hint_until - now) / 1.0)
             s = "Q  QUIT     F  FULLSCREEN     O  FILTER     S  SNAPSHOT     D  DEPTH VIEW     H  HELP"
+            if self.info.get("collect"):
+                s = s.replace("     H  HELP", "     C  MARK FOR TRAINING     H  HELP")
             self.text.add(self.W - S(78), self.H - S(56), s, 13, MUTED, "SemiBold", "rb", track=2,
                           stroke=2, alpha=a)
         if now < self.toast_until:
